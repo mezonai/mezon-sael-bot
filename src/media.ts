@@ -84,7 +84,7 @@ export async function extractAudioToWav(
       ffmpegArgs = [
         '-y',
         '-headers',
-        'Origin: https://mezon.ai\r\nReferer: https://mezon.ai/\r\n',
+        'Origin: https://mezon.ai\r\nReferer: https://mezon.ai/\r\nCache-Control: no-cache\r\n',
         '-i',
         source.playlistUrl,
         '-vn',

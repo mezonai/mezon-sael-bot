@@ -129,6 +129,7 @@ export const config = {
 
   maxVideoBytes: Number(process.env.MAX_VIDEO_MB || 100) * 1024 * 1024,
   downloadTimeoutMs: 60_000,
+  cdnMaxWaitMs: Math.max(0, Number(process.env.CDN_MAX_WAIT_SEC) || 180) * 1000,
   saelTimeoutMs: 120_000,
   sttTimeoutMs: 180_000,
 };

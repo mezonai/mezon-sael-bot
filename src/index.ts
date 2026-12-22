@@ -25,7 +25,7 @@ type IncomingMessage = {
 
 const whisper = new WhisperSttClient();
 const processedKeys = new Set<string>();
-let queue: Promise<void> = Promise.resolve();
+let gradingQueue: Promise<void> = Promise.resolve();
 
 function extractMessageText(content: IncomingMessage['content']): string {
   if (!content) return '';
@@ -80,32 +80,19 @@ async function resolveChannelById(client: MezonClient, channelId: string) {
   return await client.channels.fetch(channelId);
 }
 
-async function processAttachment(
+async function gradeResolvedAttachment(
   client: MezonClient,
   event: IncomingMessage,
   att: MezonAttachment,
-  targetChannelIds: string[]
+  targetChannelIds: string[],
+  mediaSource: Awaited<ReturnType<typeof resolveAttachmentMedia>>,
+  t0: number
 ): Promise<void> {
-  const t0 = Date.now();
   const studentName = event.display_name || event.username || event.sender_id || 'Unknown Student';
   const filename = att.filename || 'video.mp4';
-  const url = att.url!;
-
-  console.log(`[Bot] Grading "${filename}" from ${studentName} (channel ${event.channel_id})...`);
-  console.log(`[Bot] Attachment metadata:`, JSON.stringify(att));
 
   let cleanup: (() => Promise<void>) | undefined;
   try {
-    // 1. Resolve video (HLS stream) or audio (direct buffer) from Mezon CDN
-    const mediaSource = await resolveAttachmentMedia(
-      client,
-      event.channel_id!,
-      url,
-      isVideoAttachment(att),
-      config.maxVideoBytes,
-      config.downloadTimeoutMs
-    );
-
     // 2. Extract 16 kHz mono WAV via ffmpeg
     const extracted = await extractAudioToWav(mediaSource, filename);
     cleanup = extracted.cleanup;
@@ -158,6 +145,44 @@ async function processAttachment(
   }
 }
 
+async function processAttachment(
+  client: MezonClient,
+  event: IncomingMessage,
+  att: MezonAttachment,
+  targetChannelIds: string[]
+): Promise<void> {
+  const t0 = Date.now();
+  const studentName = event.display_name || event.username || event.sender_id || 'Unknown Student';
+  const filename = att.filename || 'video.mp4';
+  const url = att.url!;
+
+  console.log(`[Bot] Grading "${filename}" from ${studentName} (channel ${event.channel_id})...`);
+  console.log(`[Bot] Attachment metadata:`, JSON.stringify(att));
+
+  try {
+    // 1. Resolve video (HLS stream) or audio (direct buffer) from Mezon CDN concurrently
+    //    so waiting on slow HLS transcoding does not block other students' grading jobs.
+    const mediaSource = await resolveAttachmentMedia(
+      client,
+      event.channel_id!,
+      url,
+      isVideoAttachment(att),
+      config.maxVideoBytes,
+      config.downloadTimeoutMs,
+      config.cdnMaxWaitMs
+    );
+
+    // 2. Serialize heavy processing (ffmpeg + Whisper + SAEL) through gradingQueue
+    const job = gradingQueue.then(() =>
+      gradeResolvedAttachment(client, event, att, targetChannelIds, mediaSource, t0)
+    );
+    gradingQueue = job.catch(() => {});
+    await job;
+  } catch (err) {
+    console.error(`[Bot] Failed to grade "${filename}" from ${studentName}:`, err);
+  }
+}
+
 async function main() {
   console.log('[Bot] Starting Mezon-SAEL Video Grading Bot...');
   for (const [srcId, tgtIds] of config.channelRoutes.entries()) {
@@ -197,7 +222,8 @@ async function main() {
         if (first) processedKeys.delete(first);
       }
 
-      queue = queue.then(() => processAttachment(client, event, att, targetChannelIds));
+      // Run CDN resolution concurrently; heavy grading is serialized via gradingQueue
+      void processAttachment(client, event, att, targetChannelIds);
     }
   });
 

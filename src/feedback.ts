@@ -291,19 +291,34 @@ export function toMezonMessageContent(markedText: string): ChannelMessageContent
   return mk.length > 0 ? { t: plain, mk } : { t: plain };
 }
 
+function formatDateVi(date: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value || '';
+  return `${get('day')}/${get('month')}/${get('year')} ${get('hour')}:${get('minute')}`;
+}
+
 export function formatFeedbackMessage(params: {
   studentName: string;
   filename: string;
   transcript: string;
   sael: SaelGradeResponse;
+  date?: Date;
 }): string {
-  const { studentName, filename, transcript, sael } = params;
+  const { studentName, filename, transcript, sael, date } = params;
   const status = sael.inference_status || sael.status || 'ok';
   const aq = sael.audio_quality;
 
   const lines: string[] = [];
   lines.push(`🌟 Nhận xét bài tập nói tiếng Anh của bé`);
-  lines.push(`👶 Bé / Tài khoản: ${studentName} | 🎬 Video: ${filename}`);
+  lines.push(`👶 Bé / Tài khoản: ${studentName} | 📅 ${formatDateVi(date)} | 🎬 Video: ${filename}`);
 
   // Case 1: Rejected by validation gates
   if (status === 'non_english') {

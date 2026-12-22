@@ -1,0 +1,22 @@
+{
+  "name": "mezon-sael-bot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Mezon bot that grades student speaking videos with local Whisper + Mezon-SAEL",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "check": "tsx src/check.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "ffmpeg-static": "^5.3.0",
+    "mezon-sdk": "^2.8.68"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3"
+  }
+}

@@ -1,0 +1,102 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import dotenv from 'dotenv';
+
+dotenv.config({ path: path.resolve(__dirname, '..', '.env') });
+
+function required(name: string): string {
+  const val = process.env[name]?.trim();
+  if (!val) {
+    throw new Error(`Missing required environment variable: ${name}`);
+  }
+  return val;
+}
+
+function detectPythonBin(): string {
+  const explicit = process.env.PYTHON_BIN?.trim();
+  if (explicit) return explicit;
+
+  const projectRoot = path.resolve(__dirname, '..');
+  const siblingSaelRoot = path.resolve(projectRoot, '..', 'mezon-sael');
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          path.join(projectRoot, '.venv', 'Scripts', 'python.exe'),
+          path.join(siblingSaelRoot, '.venv', 'Scripts', 'python.exe'),
+          'python',
+        ]
+      : [
+          path.join(projectRoot, '.venv', 'bin', 'python'),
+          path.join(siblingSaelRoot, '.venv', 'bin', 'python'),
+          'python3',
+        ];
+
+  for (const candidate of candidates) {
+    if (candidate === 'python' || candidate === 'python3' || fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
+
+function resolveWhisperApiUrl(endpointRaw: string, apiKey: string): string | null {
+  let endpoint = endpointRaw.trim().replace(/\/$/, '');
+  if (!endpoint) {
+    if (apiKey.startsWith('gsk_')) endpoint = 'https://api.groq.com/openai/v1';
+    else if (apiKey.startsWith('sk-')) endpoint = 'https://api.openai.com/v1';
+  }
+  if (!endpoint) return null;
+  const lower = endpoint.toLowerCase();
+  if (lower === 'groq') return 'https://api.groq.com/openai/v1/audio/transcriptions';
+  if (lower === 'openai') return 'https://api.openai.com/v1/audio/transcriptions';
+  if (endpoint.endsWith('/audio/transcriptions') || endpoint.endsWith('/inference')) return endpoint;
+  if (lower.includes('groq.com')) {
+    if (endpoint.endsWith('/openai/v1')) return `${endpoint}/audio/transcriptions`;
+    if (endpoint.endsWith('/openai')) return `${endpoint}/v1/audio/transcriptions`;
+    return `${endpoint}/openai/v1/audio/transcriptions`;
+  }
+  if (endpoint.endsWith('/v1')) return `${endpoint}/audio/transcriptions`;
+  return `${endpoint}/v1/audio/transcriptions`;
+}
+
+function defaultWhisperApiModel(apiUrl: string): string {
+  const lower = apiUrl.toLowerCase();
+  if (lower.includes('groq.com')) return 'whisper-large-v3-turbo';
+  if (lower.includes('openai.com')) return 'whisper-1';
+  return 'Systran/faster-whisper-large-v3';
+}
+
+const whisperApiKey = (process.env.WHISPER_API_KEY || process.env.GROQ_API_KEY || '').trim();
+const whisperApiUrl = resolveWhisperApiUrl(process.env.WHISPER_API_URL || '', whisperApiKey);
+
+export const config = {
+  mezonBotId: required('MEZON_BOT_ID'),
+  mezonBotToken: required('MEZON_BOT_TOKEN'),
+  mezonHost: (process.env.MEZON_HOST || 'gw.mezon.ai').replace(/^https?:\/\//, '').replace(/\/$/, ''),
+  mezonPort: process.env.MEZON_PORT || '443',
+  mezonUseSSL: process.env.MEZON_USE_SSL ? process.env.MEZON_USE_SSL !== 'false' : true,
+
+  sourceClanId: required('SOURCE_CLAN_ID'),
+  sourceChannelId: required('SOURCE_CHANNEL_ID'),
+
+  targetClanId: required('TARGET_CLAN_ID'),
+  targetChannelId: required('TARGET_CHANNEL_ID'),
+
+  saelApiUrl: (process.env.SAEL_API_URL || 'https://mezon-ai.nccsoft.vn').replace(/\/$/, ''),
+
+  // Remote Whisper API (Groq free tier / self-hosted faster-whisper / OpenAI)
+  whisperApiUrl,
+  whisperApiKey,
+  whisperApiModel:
+    process.env.WHISPER_API_MODEL?.trim() || (whisperApiUrl ? defaultWhisperApiModel(whisperApiUrl) : ''),
+
+  // Local Python Whisper fallback
+  whisperModel: process.env.WHISPER_MODEL || 'openai/whisper-base.en',
+  pythonBin: detectPythonBin(),
+  transcribeScript: path.resolve(__dirname, '..', 'transcribe.py'),
+
+  maxVideoBytes: Number(process.env.MAX_VIDEO_MB || 100) * 1024 * 1024,
+  downloadTimeoutMs: 60_000,
+  saelTimeoutMs: 120_000,
+  sttTimeoutMs: 180_000,
+};

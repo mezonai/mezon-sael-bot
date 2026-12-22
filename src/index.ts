@@ -33,20 +33,39 @@ function extractMessageText(content: IncomingMessage['content']): string {
   return (content.t || '').trim();
 }
 
-function splitMessageChunks(text: string, maxLen = 3500): string[] {
-  if (text.length <= maxLen) return [text];
-  const chunks: string[] = [];
+function splitMessageContents(markedText: string, maxJsonBytes = 3600) {
+  const contents: ReturnType<typeof toMezonMessageContent>[] = [];
   let current = '';
-  for (const line of text.split('\n')) {
-    if (current.length + line.length + 1 > maxLen && current.length > 0) {
-      chunks.push(current);
+
+  const flush = () => {
+    if (current) {
+      contents.push(toMezonMessageContent(current));
+      current = '';
+    }
+  };
+
+  for (const line of markedText.split('\n')) {
+    const candidate = current ? `${current}\n${line}` : line;
+    const candidateJsonLen = JSON.stringify(toMezonMessageContent(candidate)).length;
+
+    if (candidateJsonLen > maxJsonBytes && current.length > 0) {
+      flush();
       current = line;
     } else {
-      current = current ? `${current}\n${line}` : line;
+      current = candidate;
+    }
+
+    // Safety guard: if a single very long line still exceeds the JSON limit, strip bold markers in that chunk
+    if (JSON.stringify(toMezonMessageContent(current)).length > maxJsonBytes) {
+      const plain = current.replace(/\*\*/g, '');
+      for (let i = 0; i < plain.length; i += 3200) {
+        contents.push({ t: plain.slice(i, i + 3200) });
+      }
+      current = '';
     }
   }
-  if (current) chunks.push(current);
-  return chunks;
+  flush();
+  return contents;
 }
 
 async function resolveTargetChannel(client: MezonClient) {
@@ -125,14 +144,14 @@ async function processAttachment(
       );
     }
 
-    const chunks = splitMessageChunks(feedback);
-    for (let i = 0; i < chunks.length; i++) {
-      await targetChannel.send(toMezonMessageContent(chunks[i]));
-      if (i < chunks.length - 1) {
+    const contents = splitMessageContents(feedback);
+    for (let i = 0; i < contents.length; i++) {
+      await targetChannel.send(contents[i]);
+      if (i < contents.length - 1) {
         await new Promise((r) => setTimeout(r, 300));
       }
     }
-    console.log(`[Bot] Sent feedback (${chunks.length} chunk(s)) to target channel ${config.targetChannelId}`);
+    console.log(`[Bot] Sent feedback (${contents.length} chunk(s)) to target channel ${config.targetChannelId}`);
   } catch (err) {
     console.error(`[Bot] Failed to grade "${filename}" from ${studentName}:`, err);
   } finally {

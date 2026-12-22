@@ -1,10 +1,11 @@
+import { EMarkdownType, type ChannelMessageContent } from 'mezon-sdk';
 import type { SaelGradeResponse, SaelIncorrectItem } from './sael';
 
 const ISSUE_LABELS_FOR_PARENTS: Record<string, string> = {
   no_speech: 'Chưa nghe rõ giọng bé trong video',
   too_short: 'Đoạn bé nói hơi ngắn (dưới 1.5 giây)',
-  too_quiet: 'Âm lượng hơi nhỏ — mẹ thử để điện thoại gần bé hơn một chút nhé',
-  clipping: 'Âm thanh hơi bị rè/vỡ — mẹ để điện thoại cách miệng bé khoảng 20–30 cm nhé',
+  too_quiet: 'Âm lượng hơi nhỏ — nên để điện thoại gần bé hơn một chút',
+  clipping: 'Âm thanh hơi bị rè/vỡ — nên để điện thoại cách miệng bé khoảng 20–30 cm',
   high_noise: 'Xung quanh hơi có nhiều tạp âm nền',
   high_reverb: 'Phòng hơi vang một chút',
   low_bandwidth: 'Âm thanh hơi nghẹt (có thể do tai nghe Bluetooth hoặc mic bị che)',
@@ -12,52 +13,66 @@ const ISSUE_LABELS_FOR_PARENTS: Record<string, string> = {
 };
 
 /**
- * Full 39-phoneme ARPAbet guide written in plain, parent-friendly Vietnamese.
+ * Full 39-phoneme ARPAbet guide written in plain, direct Vietnamese (no "mẹ nhắc bé").
  */
-const PHONEME_PARENT_TIPS: Record<string, { label: string; tip: string }> = {
+const PHONEME_GUIDE: Record<string, { label: string; tip: string }> = {
   // Consonants (24)
-  P: { label: 'âm "p"', tip: 'mím hai môi rồi bật nhẹ hơi ra (không rung cổ họng)' },
-  B: { label: 'âm "b"', tip: 'mím hai môi rõ rồi bật ra có tiếng vang' },
-  T: { label: 'âm "t"', tip: 'bật nhẹ đầu lưỡi ra sau răng trên, nhất là ở cuối từ' },
-  D: { label: 'âm "d"', tip: 'đọc rõ âm "đ/d" ở đầu và cuối từ' },
-  K: { label: 'âm "k"', tip: 'bật nhẹ hơi từ cuống họng cho dứt khoát, nhất là âm cuối' },
-  G: { label: 'âm "g"', tip: 'đọc rõ âm "g" có rung nhẹ cổ họng' },
-  CH: { label: 'âm "ch"', tip: 'chu môi nhẹ rồi bật gọn âm "ch" (như trong "chair")' },
-  JH: { label: 'âm "j/dg"', tip: 'chu môi nhẹ và đọc rõ âm "dờ-chờ" có rung giọng (như trong "jump")' },
-  F: { label: 'âm "f"', tip: 'chạm nhẹ răng trên vào môi dưới rồi thổi hơi nhẹ' },
-  V: { label: 'âm "v"', tip: 'chạm nhẹ răng trên vào môi dưới và rung giọng' },
-  TH: { label: 'âm "th" (vô thanh)', tip: 'đặt nhẹ đầu lưỡi giữa hai hàm răng rồi thổi hơi nhẹ (như "think")' },
-  DH: { label: 'âm "th" (hữu thanh)', tip: 'đặt nhẹ đầu lưỡi giữa hai hàm răng và rung nhẹ giọng (như "this")' },
-  S: { label: 'âm "s"', tip: 'kéo nhẹ hơi xì qua kẽ răng cho rõ, đặc biệt ở cuối từ' },
-  Z: { label: 'âm "z"', tip: 'đọc âm "z" có rung nhẹ cổ họng (như tiếng ong kêu)' },
-  SH: { label: 'âm "sh"', tip: 'chu môi nhẹ rồi thổi hơi "sờ" nặng (như "she", "shoe")' },
-  ZH: { label: 'âm "zh"', tip: 'chu môi nhẹ và rung giọng (như âm giữa trong "treasure")' },
-  HH: { label: 'âm "h"', tip: 'thở nhẹ một luồng hơi rõ ở đầu từ (như "hat", "hello")' },
-  M: { label: 'âm "m"', tip: 'khép kín hai môi khi kết thúc âm "m"' },
-  N: { label: 'âm "n"', tip: 'đưa đầu lưỡi chạm nhẹ vòm miệng sau răng trên cho rõ âm "n"' },
-  NG: { label: 'âm "ng"', tip: 'đọc rõ âm mũi "ng" ở cuối từ (như "sing", "going")' },
-  L: { label: 'âm "l"', tip: 'đưa đầu lưỡi chạm nhẹ chân răng trên khi đọc âm "l"' },
-  R: { label: 'âm "r"', tip: 'cong nhẹ đầu lưỡi lên (không chạm vòm miệng) và hơi tròn môi' },
-  W: { label: 'âm "w"', tip: 'tròn môi nhỏ như huýt sáo rồi mở miệng đọc âm "w"' },
-  Y: { label: 'âm "y"', tip: 'đọc rõ âm "dờ/y" nhẹ ở đầu từ (như "yes", "you")' },
+  P: { label: 'Âm "p"', tip: 'mím hai môi rồi bật nhẹ hơi ra (không rung cổ họng)' },
+  B: { label: 'Âm "b"', tip: 'mím hai môi rõ rồi bật ra có tiếng vang' },
+  T: { label: 'Âm "t"', tip: 'bật nhẹ đầu lưỡi ra sau răng trên, nhất là ở cuối từ' },
+  D: { label: 'Âm "d"', tip: 'đọc rõ âm "đ/d" ở đầu và cuối từ' },
+  K: { label: 'Âm "k"', tip: 'bật nhẹ hơi từ cuống họng cho dứt khoát, nhất là âm cuối' },
+  G: { label: 'Âm "g"', tip: 'đọc rõ âm "g" có rung nhẹ cổ họng' },
+  CH: { label: 'Âm "ch"', tip: 'chu môi nhẹ rồi bật gọn âm "ch" (như trong "chair")' },
+  JH: { label: 'Âm "j/dg"', tip: 'chu môi nhẹ và đọc rõ âm "dờ-chờ" có rung giọng (như trong "jump")' },
+  F: { label: 'Âm "f"', tip: 'chạm nhẹ răng trên vào môi dưới rồi thổi hơi nhẹ' },
+  V: { label: 'Âm "v"', tip: 'chạm nhẹ răng trên vào môi dưới và rung giọng' },
+  TH: { label: 'Âm "th" (vô thanh)', tip: 'đặt nhẹ đầu lưỡi giữa hai hàm răng rồi thổi hơi nhẹ (như "think")' },
+  DH: { label: 'Âm "th" (hữu thanh)', tip: 'đặt nhẹ đầu lưỡi giữa hai hàm răng và rung nhẹ giọng (như "this")' },
+  S: { label: 'Âm "s"', tip: 'kéo nhẹ hơi xì qua kẽ răng cho rõ, đặc biệt ở cuối từ' },
+  Z: { label: 'Âm "z"', tip: 'đọc âm "z" có rung nhẹ cổ họng (như tiếng ong kêu)' },
+  SH: { label: 'Âm "sh"', tip: 'chu môi nhẹ rồi thổi hơi "sờ" nặng (như "she", "shoe")' },
+  ZH: { label: 'Âm "zh"', tip: 'chu môi nhẹ và rung giọng (như âm giữa trong "treasure")' },
+  HH: { label: 'Âm "h"', tip: 'thở nhẹ một luồng hơi rõ ở đầu từ (như "hat", "hello")' },
+  M: { label: 'Âm "m"', tip: 'khép kín hai môi khi kết thúc âm "m"' },
+  N: { label: 'Âm "n"', tip: 'đưa đầu lưỡi chạm nhẹ vòm miệng sau răng trên cho rõ âm "n"' },
+  NG: { label: 'Âm "ng"', tip: 'đọc rõ âm mũi "ng" ở cuối từ (như "sing", "going")' },
+  L: { label: 'Âm "l"', tip: 'đưa đầu lưỡi chạm nhẹ chân răng trên khi đọc âm "l"' },
+  R: { label: 'Âm "r"', tip: 'cong nhẹ đầu lưỡi lên (không chạm vòm miệng) và hơi tròn môi' },
+  W: { label: 'Âm "w"', tip: 'tròn môi nhỏ như huýt sáo rồi mở miệng đọc âm "w"' },
+  Y: { label: 'Âm "y"', tip: 'đọc rõ âm "dờ/y" nhẹ ở đầu từ (như "yes", "you")' },
 
   // Vowels (15)
-  IY: { label: 'âm "i dài"', tip: 'hơi cười nhẹ và kéo dài âm "i" thêm một chút (như "see", "tree")' },
-  IH: { label: 'âm "i ngắn"', tip: 'đọc gọn, thả lỏng môi (như "sit", "big", không kéo dài quá)' },
-  EY: { label: 'âm "ây"', tip: 'đọc rõ âm "ây" liền mạch (như "day", "train", không rút thành "e")' },
-  EH: { label: 'âm "e"', tip: 'mở miệng vừa phải, đọc rõ âm "e" (như "bed", "red", "everyone")' },
-  AE: { label: 'âm "a bẹt"', tip: 'mở miệng rộng hơn một chút giữa "a" và "e" (như "cat", "hat")' },
-  AA: { label: 'âm "a mở"', tip: 'mở miệng rộng và hạ hàm xuống một chút (như "hot", "father")' },
-  AO: { label: 'âm "o mở"', tip: 'tròn môi vừa phải, đọc rõ âm "o" sâu hơn một chút (như "door", "ball")' },
-  OW: { label: 'âm "âu"', tip: 'tròn môi dần về cuối âm "âu" (như "go", "home")' },
-  UH: { label: 'âm "u ngắn"', tip: 'đọc gọn âm "u/ư" nhẹ, không chu môi quá chặt (như "book", "good")' },
-  UW: { label: 'âm "u dài"', tip: 'chu môi tròn rõ và kéo dài âm "u" một chút (như "room", "blue")' },
-  AH: { label: 'âm "ơ/ă" ngắn', tip: 'thả lỏng miệng, đọc ngắn và nhẹ (như "cup", "bus")' },
-  ER: { label: 'âm "ơ" cong lưỡi', tip: 'hơi cong nhẹ đầu lưỡi khi đọc âm "ơ" (như "bird", "nurse", "her")' },
-  AY: { label: 'âm "ai"', tip: 'mở miệng rõ từ "a" chuyển sang "i" (như "my", "night", "like")' },
-  AW: { label: 'âm "ao"', tip: 'mở miệng từ "a" rồi tròn môi sang "u" (như "house", "down")' },
-  OY: { label: 'âm "oi"', tip: 'tròn môi "o" rồi chuyển rõ sang "i" (như "boy", "toy")' },
+  IY: { label: 'Âm "i dài"', tip: 'hơi cười nhẹ và kéo dài âm "i" thêm một chút (như "see", "tree")' },
+  IH: { label: 'Âm "i ngắn"', tip: 'đọc gọn, thả lỏng môi (như "sit", "big", không kéo dài quá)' },
+  EY: { label: 'Âm "ây"', tip: 'đọc rõ âm "ây" liền mạch (như "day", "train", không rút thành "e")' },
+  EH: { label: 'Âm "e"', tip: 'mở miệng vừa phải, đọc rõ âm "e" (như "bed", "red", "everyone")' },
+  AE: { label: 'Âm "a bẹt"', tip: 'mở miệng rộng hơn một chút giữa "a" và "e" (như "cat", "hat")' },
+  AA: { label: 'Âm "a mở"', tip: 'mở miệng rộng và hạ hàm xuống một chút (như "hot", "father")' },
+  AO: { label: 'Âm "o mở"', tip: 'tròn môi vừa phải, đọc rõ âm "o" sâu hơn một chút (như "door", "ball")' },
+  OW: { label: 'Âm "âu"', tip: 'tròn môi dần về cuối âm "âu" (như "go", "home")' },
+  UH: { label: 'Âm "u ngắn"', tip: 'đọc gọn âm "u/ư" nhẹ, không chu môi quá chặt (như "book", "good")' },
+  UW: { label: 'Âm "u dài"', tip: 'chu môi tròn rõ và kéo dài âm "u" một chút (như "room", "blue")' },
+  AH: { label: 'Âm "ơ/ă" ngắn', tip: 'thả lỏng miệng, đọc ngắn và nhẹ (như "cup", "bus")' },
+  ER: { label: 'Âm "ơ" cong lưỡi', tip: 'hơi cong nhẹ đầu lưỡi khi đọc âm "ơ" (như "bird", "nurse", "her")' },
+  AY: { label: 'Âm "ai"', tip: 'mở miệng rõ từ "a" chuyển sang "i" (như "my", "night", "like")' },
+  AW: { label: 'Âm "ao"', tip: 'mở miệng từ "a" rồi tròn môi sang "u" (như "house", "down")' },
+  OY: { label: 'Âm "oi"', tip: 'tròn môi "o" rồi chuyển rõ sang "i" (như "boy", "toy")' },
 };
+
+// Common weak-form function words that even native speakers reduce in natural speech
+const FUNCTION_WORDS = new Set([
+  'a', 'an', 'the', 'to', 'of', 'in', 'on', 'at', 'by', 'for', 'with', 'from', 'up', 'out',
+  'and', 'or', 'but', 'so', 'not', 'as', 'if', 'is', 'am', 'are', 'was', 'were', 'be', 'been',
+  'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would', 'can', 'could', 'should',
+  'i', 'you', 'he', 'she', 'it', 'we', 'they', 'me', 'him', 'her', 'us', 'them',
+  'my', 'your', 'his', 'its', 'our', 'their', 'this', 'that', 'these', 'those', 'how', 'who',
+  "i'm", "it's", "that's", "don't", "can't", "won't", "we're", "you're", "they're",
+]);
+
+function normalizeWord(w: string): string {
+  return w.toLowerCase().replace(/^[^a-z']+|[^a-z']+$/g, '');
+}
 
 function stars(count: number): string {
   const n = Math.max(1, Math.min(5, Math.round(count)));
@@ -83,10 +98,6 @@ function countWords(text: string): number {
   return text.trim() ? text.trim().split(/\s+/).length : 0;
 }
 
-/**
- * Kid-friendly 1–5 star scores adapted for children reading stories or practicing English
- * (instead of harsh adult IELTS band calibration).
- */
 function computeKidRatings(sael: SaelGradeResponse, wordCount: number) {
   const prComp = sael.components?.pronunciation;
   const flComp = sael.components?.fluency;
@@ -144,25 +155,19 @@ function summarizeIssuesForParents(issues: string[] | undefined): string[] {
   return issues.map((code) => ISSUE_LABELS_FOR_PARENTS[code] || code);
 }
 
-// Common weak-form function words that even native speakers reduce in natural speech
-const FUNCTION_WORDS = new Set([
-  'a', 'an', 'the', 'to', 'of', 'in', 'on', 'at', 'by', 'for', 'with', 'from', 'up', 'out',
-  'and', 'or', 'but', 'so', 'not', 'as', 'if', 'is', 'am', 'are', 'was', 'were', 'be', 'been',
-  'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would', 'can', 'could', 'should',
-  'i', 'you', 'he', 'she', 'it', 'we', 'they', 'me', 'him', 'her', 'us', 'them',
-  'my', 'your', 'his', 'its', 'our', 'their', 'this', 'that', 'these', 'those', 'how', 'who',
-  "i'm", "it's", "that's", "don't", "can't", "won't", "we're", "you're", "they're",
-]);
+type PhonemeSelection = {
+  tipLines: string[];
+  targetWords: Set<string>;
+};
 
-/**
- * Groups mispronounced phonemes from `sael.incorrectness` on meaningful content words,
- * filtering out single-occurrence noise so native/very clear speakers are not over-flagged.
- */
-function buildFocusedPhonemeTips(
+function selectFocusedPhonemes(
   items: SaelIncorrectItem[] | undefined,
   clarityStars: number
-): string[] {
-  if (!items || items.length === 0) return [];
+): PhonemeSelection {
+  const targetWords = new Set<string>();
+  if (!items || items.length === 0) {
+    return { tipLines: [], targetWords };
+  }
 
   const grouped = new Map<string, { count: number; words: string[]; wordSet: Set<string> }>();
 
@@ -171,7 +176,7 @@ function buildFocusedPhonemeTips(
     if (!phoneme) continue;
 
     const rawWord = (item.word || '').trim();
-    const normWord = rawWord.toLowerCase().replace(/^[^a-z']+|[^a-z']+$/g, '');
+    const normWord = normalizeWord(rawWord);
     if (!normWord || normWord.length <= 2 || FUNCTION_WORDS.has(normWord)) continue;
 
     let bucket = grouped.get(phoneme);
@@ -189,8 +194,6 @@ function buildFocusedPhonemeTips(
 
   const allSorted = Array.from(grouped.entries()).sort((a, b) => b[1].count - a[1].count);
 
-  // For 5-star (very clear/native) speech: only mention sounds that clearly recur (>= 3 times), max 2 items
-  // For other levels: focus on recurring sounds (>= 2 times), up to 6 key sounds (fallback to top 3 if all are 1x)
   let selected: Array<[string, { count: number; words: string[]; wordSet: Set<string> }]>;
   if (clarityStars >= 5) {
     selected = allSorted.filter(([, info]) => info.count >= 3).slice(0, 2);
@@ -199,21 +202,93 @@ function buildFocusedPhonemeTips(
     selected = (recurring.length > 0 ? recurring : allSorted.slice(0, 3)).slice(0, 6);
   }
 
-  const lines: string[] = [];
+  const tipLines: string[] = [];
   for (const [phoneme, info] of selected) {
-    const guide = PHONEME_PARENT_TIPS[phoneme];
-    const label = guide ? guide.label : `âm "${phoneme.toLowerCase()}"`;
-    const tip = guide ? guide.tip : `đọc chậm và rõ hơn một chút`;
+    const guide = PHONEME_GUIDE[phoneme];
+    const label = guide ? guide.label : `Âm "${phoneme.toLowerCase()}"`;
+    const tip = guide ? guide.tip : 'đọc chậm và rõ hơn một chút';
+
+    for (const w of info.wordSet) targetWords.add(w);
 
     const maxWords = 5;
     const shownWords = info.words.slice(0, maxWords).map((w) => `"${w}"`).join(', ');
     const more = info.words.length > maxWords ? ` (+${info.words.length - maxWords} từ khác)` : '';
-    const wordsPart = shownWords ? ` (trong các từ: ${shownWords}${more})` : '';
+    const wordsPart = shownWords ? ` (trong ${shownWords}${more})` : '';
 
-    lines.push(`• ${label}${wordsPart} — mẹ nhắc bé ${tip}.`);
+    tipLines.push(`• ${label}${wordsPart}: ${tip}.`);
   }
 
-  return lines;
+  return { tipLines, targetWords };
+}
+
+/**
+ * Extracts only the sentences from `transcript` that contain at least one word in `targetWords`,
+ * wrapping those words with `**word**` markers so `toMezonMessageContent` can bold them via `mk`.
+ */
+function buildHighlightedSentences(
+  transcript: string,
+  targetWords: Set<string>,
+  maxSentences = 8
+): string[] {
+  if (!transcript.trim() || targetWords.size === 0) return [];
+
+  const rawSentences = transcript
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const matched: Array<{ text: string; hitCount: number; order: number }> = [];
+
+  rawSentences.forEach((sentence, idx) => {
+    let hitCount = 0;
+    const highlighted = sentence.replace(/[A-Za-z][A-Za-z']*/g, (token) => {
+      const norm = normalizeWord(token);
+      if (targetWords.has(norm)) {
+        hitCount += 1;
+        return `**${token}**`;
+      }
+      return token;
+    });
+    if (hitCount > 0) {
+      matched.push({ text: highlighted, hitCount, order: idx });
+    }
+  });
+
+  if (matched.length <= maxSentences) {
+    return matched.map((m) => `• ${m.text}`);
+  }
+
+  // Keep the sentences with the most target words, preserving their original order in the story
+  const top = [...matched]
+    .sort((a, b) => b.hitCount - a.hitCount || a.order - b.order)
+    .slice(0, maxSentences)
+    .sort((a, b) => a.order - b.order);
+
+  return top.map((m) => `• ${m.text}`);
+}
+
+/**
+ * Converts a string with `**bold**` markers into Mezon's `{ t, mk }` format
+ * (strips `**` and adds `EMarkdownType.BOLD` ranges so Mezon renders actual bold text).
+ */
+export function toMezonMessageContent(markedText: string): ChannelMessageContent {
+  let plain = '';
+  const mk: Array<{ type: EMarkdownType; s: number; e: number }> = [];
+  const regex = /\*\*([^*]+)\*\*/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = regex.exec(markedText)) !== null) {
+    plain += markedText.slice(lastIndex, match.index);
+    const s = plain.length;
+    plain += match[1];
+    const e = plain.length;
+    mk.push({ type: EMarkdownType.BOLD, s, e });
+    lastIndex = regex.lastIndex;
+  }
+  plain += markedText.slice(lastIndex);
+
+  return mk.length > 0 ? { t: plain, mk } : { t: plain };
 }
 
 export function formatFeedbackMessage(params: {
@@ -221,9 +296,8 @@ export function formatFeedbackMessage(params: {
   filename: string;
   transcript: string;
   sael: SaelGradeResponse;
-  totalElapsedMs: number;
 }): string {
-  const { studentName, filename, transcript, sael, totalElapsedMs } = params;
+  const { studentName, filename, transcript, sael } = params;
   const status = sael.inference_status || sael.status || 'ok';
   const aq = sael.audio_quality;
 
@@ -236,7 +310,7 @@ export function formatFeedbackMessage(params: {
     lines.push('');
     lines.push(`💬 Hệ thống chưa nhận diện được tiếng Anh trong video này`);
     lines.push(`• Có thể bé nói hơi nhỏ hoặc trong video chủ yếu là tiếng Việt.`);
-    lines.push(`• Mẹ hãy giúp bé quay lại một đoạn ngắn nói tiếng Anh rõ hơn để hệ thống gửi nhận xét nhé! 💖`);
+    lines.push(`• Hãy giúp bé quay lại một đoạn ngắn nói tiếng Anh rõ hơn để hệ thống gửi nhận xét nhé! 💖`);
     return lines.join('\n');
   }
 
@@ -249,7 +323,7 @@ export function formatFeedbackMessage(params: {
     } else {
       lines.push(`• Chưa nghe rõ giọng bé trong video.`);
     }
-    lines.push(`• Mẹ chọn góc yên tĩnh và đặt điện thoại gần bé hơn một chút rồi gửi lại nhé! 💖`);
+    lines.push(`• Chọn góc yên tĩnh và đặt điện thoại gần bé hơn một chút rồi gửi lại nhé! 💖`);
     return lines.join('\n');
   }
 
@@ -282,7 +356,7 @@ export function formatFeedbackMessage(params: {
   }
 
   if (praises.length === 0) {
-    praises.push(`• Bé rất tự tin khi quay video thực hành nói tiếng Anh — mẹ nhớ khen động viên bé nhé!`);
+    praises.push(`• Bé rất tự tin khi quay video thực hành nói tiếng Anh!`);
   }
 
   lines.push('');
@@ -295,35 +369,35 @@ export function formatFeedbackMessage(params: {
   lines.push(`• Độ trôi chảy & nhịp đọc: ${stars(fluencyStars)} (${starLabel(fluencyStars)})`);
   lines.push(`• Ngữ điệu & biểu cảm: ${stars(intonationStars)} (${starLabel(intonationStars)})`);
 
-  const phonemeTips = buildFocusedPhonemeTips(sael.incorrectness, clarityStars);
-  if (phonemeTips.length > 0) {
+  const { tipLines, targetWords } = selectFocusedPhonemes(sael.incorrectness, clarityStars);
+  const highlightedSentences = buildHighlightedSentences(transcript, targetWords, 8);
+
+  if (highlightedSentences.length > 0) {
+    lines.push('');
+    lines.push(`📝 Các câu có từ cần chỉnh phát âm (từ in đậm):`);
+    lines.push(...highlightedSentences);
+  }
+
+  if (tipLines.length > 0) {
     lines.push('');
     lines.push(
       clarityStars >= 5
         ? `💡 Phát âm đã rất rõ và tự nhiên! Chỉ lưu ý nhẹ thêm:`
-        : `💡 Các âm trọng tâm mẹ có thể cùng bé luyện thêm:`
+        : `💡 Hướng dẫn chỉnh phát âm cho chuẩn:`
     );
-    lines.push(...phonemeTips);
+    lines.push(...tipLines);
   } else if (clarityStars >= 5) {
     lines.push('');
     lines.push(`💡 Phát âm của bé đã rất rõ ràng và tự nhiên, hầu như không có lỗi đáng kể!`);
   }
 
-  if (transcript) {
-    lines.push('');
-    lines.push(`📝 Nội dung hệ thống nghe được từ bé:`);
-    lines.push(transcript);
-  }
-
   if (aq?.status === 'warning' && aq.issues?.length) {
     lines.push('');
-    lines.push(`🔊 Góp ý nhỏ cho mẹ khi quay video lần sau:`);
+    lines.push(`🔊 Góp ý nhỏ khi quay video lần sau:`);
     for (const r of summarizeIssuesForParents(aq.issues)) {
       lines.push(`• ${r}`);
     }
   }
 
-  lines.push('');
-  lines.push(`⏱️ Xử lý trong ${(totalElapsedMs / 1000).toFixed(1)}s`);
   return lines.join('\n');
 }

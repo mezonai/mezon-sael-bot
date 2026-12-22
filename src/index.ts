@@ -9,7 +9,7 @@ import {
 } from './media';
 import { WhisperSttClient } from './stt';
 import { gradeWithSael } from './sael';
-import { formatFeedbackMessage } from './feedback';
+import { formatFeedbackMessage, toMezonMessageContent } from './feedback';
 
 type IncomingMessage = {
   sender_id?: string;
@@ -110,13 +110,12 @@ async function processAttachment(
       `[Bot] SAEL done (${totalElapsedMs} ms): status=${sael.inference_status}, PR=${sael.bands?.pronunciation}, FC=${sael.bands?.fluency}`
     );
 
-    // 5. Send formatted feedback to target channel
+    // 5. Send formatted feedback to target channel (with Mezon native BOLD mk spans)
     const feedback = formatFeedbackMessage({
       studentName,
       filename,
       transcript: referenceText,
       sael,
-      totalElapsedMs,
     });
 
     const targetChannel = await resolveTargetChannel(client);
@@ -128,7 +127,7 @@ async function processAttachment(
 
     const chunks = splitMessageChunks(feedback);
     for (let i = 0; i < chunks.length; i++) {
-      await targetChannel.send({ t: chunks[i] });
+      await targetChannel.send(toMezonMessageContent(chunks[i]));
       if (i < chunks.length - 1) {
         await new Promise((r) => setTimeout(r, 300));
       }

@@ -66,6 +66,37 @@ function defaultWhisperApiModel(apiUrl: string): string {
   return 'Systran/faster-whisper-large-v3';
 }
 
+function parseChannelRoutes(): Map<string, string[]> {
+  const routes = new Map<string, string[]>();
+  const raw = process.env.CHANNEL_ROUTES?.trim();
+
+  if (raw) {
+    for (const entry of raw.split(',')) {
+      const trimmed = entry.trim();
+      if (!trimmed) continue;
+      const [srcPart, tgtPart] = trimmed.split(':').map((s) => s.trim());
+      if (!srcPart) continue;
+      const targets = (tgtPart ? tgtPart.split('+') : [srcPart])
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const existing = routes.get(srcPart) || [];
+      for (const t of targets) {
+        if (!existing.includes(t)) existing.push(t);
+      }
+      routes.set(srcPart, existing);
+    }
+  }
+
+  if (routes.size === 0) {
+    const src = required('SOURCE_CHANNEL_ID');
+    const tgt = process.env.TARGET_CHANNEL_ID?.trim() || src;
+    routes.set(src, [tgt]);
+  }
+
+  return routes;
+}
+
+const channelRoutes = parseChannelRoutes();
 const whisperApiKey = (process.env.WHISPER_API_KEY || process.env.GROQ_API_KEY || '').trim();
 const whisperApiUrl = resolveWhisperApiUrl(process.env.WHISPER_API_URL || '', whisperApiKey);
 
@@ -76,11 +107,10 @@ export const config = {
   mezonPort: process.env.MEZON_PORT || '443',
   mezonUseSSL: process.env.MEZON_USE_SSL ? process.env.MEZON_USE_SSL !== 'false' : true,
 
-  sourceClanId: required('SOURCE_CLAN_ID'),
-  sourceChannelId: required('SOURCE_CHANNEL_ID'),
-
-  targetClanId: required('TARGET_CLAN_ID'),
-  targetChannelId: required('TARGET_CHANNEL_ID'),
+  /** Map of sourceChannelId -> targetChannelIds[] */
+  channelRoutes,
+  sourceClanId: process.env.SOURCE_CLAN_ID?.trim() || '',
+  targetClanId: process.env.TARGET_CLAN_ID?.trim() || '',
 
   saelApiUrl: (process.env.SAEL_API_URL || 'https://mezon-ai.nccsoft.vn').replace(/\/$/, ''),
 

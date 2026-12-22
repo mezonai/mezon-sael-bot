@@ -21,22 +21,23 @@ async function main() {
   console.log('[Check] LOGIN OK! botId =', client.clientId);
   const clanIds = Array.from(client.clans.values()).map((c) => `${c.id} (${c.name})`);
   console.log('[Check] Joined clans:', clanIds);
-  console.log('[Check] Has source clan:', Boolean(client.clans.get(config.sourceClanId)));
-  console.log('[Check] Has target clan:', Boolean(client.clans.get(config.targetClanId)));
 
-  for (const [label, chId] of [
-    ['Source channel', config.sourceChannelId],
-    ['Target channel', config.targetChannelId],
-  ] as const) {
+  const uniqueChannels = new Set<string>();
+  for (const [src, tgts] of config.channelRoutes.entries()) {
+    console.log(`[Check] Route: ${src} -> [${tgts.join(', ')}]`);
+    uniqueChannels.add(src);
+    for (const t of tgts) uniqueChannels.add(t);
+  }
+
+  for (const chId of uniqueChannels) {
     try {
       const ch = await client.channels.fetch(chId);
-      console.log(`[Check] ${label} (${chId}): OK ->`, (ch as { name?: string })?.name || '(loaded)');
+      console.log(`[Check] Channel ${chId}: OK ->`, (ch as { name?: string })?.name || '(loaded)');
     } catch (err) {
-      console.log(`[Check] ${label} (${chId}): ERROR ->`, err instanceof Error ? err.message : err);
+      console.log(`[Check] Channel ${chId}: ERROR ->`, err instanceof Error ? err.message : err);
     }
   }
 
-  // Also check SAEL API health
   try {
     const res = await fetch(`${config.saelApiUrl}/health`, { signal: AbortSignal.timeout(10_000) });
     console.log(`[Check] SAEL API (${config.saelApiUrl}/health): HTTP ${res.status}`, await res.text());

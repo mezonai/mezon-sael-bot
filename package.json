@@ -5,7 +5,9 @@
   "description": "Mezon bot that grades student speaking videos with local Whisper + Mezon-SAEL",
   "scripts": {
     "dev": "tsx watch src/index.ts",
+    "build": "tsc",
     "start": "tsx src/index.ts",
+    "start:prod": "node dist/index.js",
     "check": "tsx src/check.ts",
     "typecheck": "tsc --noEmit"
   },

@@ -20,9 +20,11 @@ import re
 import sys
 import time
 import warnings
+import wave
 
 warnings.filterwarnings("ignore")
 
+import numpy as np
 from faster_whisper import WhisperModel
 
 
@@ -72,8 +74,22 @@ def _dedupe_loops(text: str) -> str:
     return " ".join(cleaned)
 
 
+def _read_pcm16_mono_wav(wav_path: str) -> np.ndarray:
+    """
+    Read a 16 kHz mono PCM16 WAV using stdlib `wave` + `numpy` so `faster-whisper`
+    bypasses `av.open(..., metadata_errors=...)` (avoids PyAV version mismatch on Ubuntu).
+    """
+    with wave.open(wav_path, "rb") as wf:
+        if wf.getframerate() == 16000 and wf.getnchannels() == 1 and wf.getsampwidth() == 2:
+            raw = wf.readframes(wf.getnframes())
+            return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    # Fallback to path string if non-standard WAV
+    return wav_path  # type: ignore[return-value]
+
+
 def transcribe_wav(model: WhisperModel, wav_path: str) -> dict:
     t0 = time.perf_counter()
+    audio_input = _read_pcm16_mono_wav(wav_path)
     kwargs: dict = {
         "beam_size": 5,
         "vad_filter": True,
@@ -83,7 +99,7 @@ def transcribe_wav(model: WhisperModel, wav_path: str) -> dict:
     if not MODEL_NAME.endswith(".en"):
         kwargs["language"] = "en"
 
-    segments, _info = model.transcribe(wav_path, **kwargs)
+    segments, _info = model.transcribe(audio_input, **kwargs)
     raw_text = " ".join(seg.text.strip() for seg in segments if seg.text and seg.text.strip())
     text = _dedupe_loops(raw_text)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)

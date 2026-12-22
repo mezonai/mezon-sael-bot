@@ -68,26 +68,23 @@ function splitMessageContents(markedText: string, maxJsonBytes = 3600) {
   return contents;
 }
 
-async function resolveTargetChannel(client: MezonClient) {
-  const cached = client.channels.get(config.targetChannelId);
+async function resolveChannelById(client: MezonClient, channelId: string) {
+  const cached = client.channels.get(channelId);
   if (cached) return cached;
 
-  const clan = client.clans.get(config.targetClanId);
-  if (clan) {
-    const ch = clan.channels.get(config.targetChannelId);
+  for (const clan of client.clans.values()) {
+    const ch = clan.channels.get(channelId);
     if (ch) return ch;
-    await clan.loadChannels().catch(() => {});
-    const loaded = clan.channels.get(config.targetChannelId);
-    if (loaded) return loaded;
   }
 
-  return await client.channels.fetch(config.targetChannelId);
+  return await client.channels.fetch(channelId);
 }
 
 async function processAttachment(
   client: MezonClient,
   event: IncomingMessage,
-  att: MezonAttachment
+  att: MezonAttachment,
+  targetChannelIds: string[]
 ): Promise<void> {
   const t0 = Date.now();
   const studentName = event.display_name || event.username || event.sender_id || 'Unknown Student';
@@ -137,21 +134,23 @@ async function processAttachment(
       sael,
     });
 
-    const targetChannel = await resolveTargetChannel(client);
-    if (!targetChannel) {
-      throw new Error(
-        `Cannot resolve target channel ${config.targetChannelId} in clan ${config.targetClanId}. Make sure the bot is added to both clans/channels.`
-      );
-    }
-
     const contents = splitMessageContents(feedback);
-    for (let i = 0; i < contents.length; i++) {
-      await targetChannel.send(contents[i]);
-      if (i < contents.length - 1) {
-        await new Promise((r) => setTimeout(r, 300));
+    for (const targetChannelId of targetChannelIds) {
+      const targetChannel = await resolveChannelById(client, targetChannelId);
+      if (!targetChannel) {
+        console.error(
+          `[Bot] Cannot resolve target channel ${targetChannelId}. Make sure the bot is added to that clan/channel.`
+        );
+        continue;
       }
+      for (let i = 0; i < contents.length; i++) {
+        await targetChannel.send(contents[i]);
+        if (i < contents.length - 1) {
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      }
+      console.log(`[Bot] Sent feedback (${contents.length} chunk(s)) to target channel ${targetChannelId}`);
     }
-    console.log(`[Bot] Sent feedback (${contents.length} chunk(s)) to target channel ${config.targetChannelId}`);
   } catch (err) {
     console.error(`[Bot] Failed to grade "${filename}" from ${studentName}:`, err);
   } finally {
@@ -161,8 +160,9 @@ async function processAttachment(
 
 async function main() {
   console.log('[Bot] Starting Mezon-SAEL Video Grading Bot...');
-  console.log(`[Bot] Source: clan=${config.sourceClanId}, channel=${config.sourceChannelId}`);
-  console.log(`[Bot] Target: clan=${config.targetClanId}, channel=${config.targetChannelId}`);
+  for (const [srcId, tgtIds] of config.channelRoutes.entries()) {
+    console.log(`[Bot] Route: source=${srcId} -> targets=[${tgtIds.join(', ')}]`);
+  }
   console.log(`[Bot] SAEL API: ${config.saelApiUrl}`);
   if (config.whisperApiUrl) {
     console.log(`[Bot] Whisper STT: remote API (${config.whisperApiModel} @ ${config.whisperApiUrl})`);
@@ -181,7 +181,8 @@ async function main() {
   client.onChannelMessage(async (rawEvent: unknown) => {
     const event = rawEvent as IncomingMessage;
     if (!event || event.sender_id === client.clientId) return;
-    if (event.channel_id !== config.sourceChannelId) return;
+    const targetChannelIds = event.channel_id ? config.channelRoutes.get(event.channel_id) : undefined;
+    if (!targetChannelIds || targetChannelIds.length === 0) return;
 
     const mediaAttachments = (event.attachments || []).filter(isSupportedMediaAttachment);
     if (mediaAttachments.length === 0) return;
@@ -196,7 +197,7 @@ async function main() {
         if (first) processedKeys.delete(first);
       }
 
-      queue = queue.then(() => processAttachment(client, event, att));
+      queue = queue.then(() => processAttachment(client, event, att, targetChannelIds));
     }
   });
 

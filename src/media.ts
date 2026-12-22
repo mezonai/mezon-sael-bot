@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -35,9 +35,32 @@ export function isSupportedMediaAttachment(att: MezonAttachment): boolean {
   return AUDIO_EXTS.has(path.extname(name));
 }
 
+let resolvedFfmpegPath: string | null = null;
+
+/**
+ * Prefer system `ffmpeg` (e.g. `/usr/bin/ffmpeg` on Ubuntu 24.04) over `ffmpeg-static`,
+ * because the static Linux binary built on Debian 8 segfaults (SIGSEGV) on HTTPS DNS lookup
+ * under Ubuntu 24.04 glibc. Falls back to `ffmpeg-static` on Windows/dev machines without system ffmpeg.
+ */
 function getFfmpegPath(): string {
-  if (ffmpegStatic) return ffmpegStatic;
-  return 'ffmpeg';
+  if (resolvedFfmpegPath) return resolvedFfmpegPath;
+
+  const explicit = process.env.FFMPEG_PATH?.trim();
+  if (explicit) {
+    resolvedFfmpegPath = explicit;
+    return resolvedFfmpegPath;
+  }
+
+  try {
+    execFileSync('ffmpeg', ['-version'], { stdio: 'ignore', timeout: 3_000 });
+    resolvedFfmpegPath = 'ffmpeg';
+    return resolvedFfmpegPath;
+  } catch {
+    // System ffmpeg not on PATH; fall back to bundled ffmpeg-static
+  }
+
+  resolvedFfmpegPath = ffmpegStatic || 'ffmpeg';
+  return resolvedFfmpegPath;
 }
 
 /**

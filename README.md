@@ -17,20 +17,28 @@ Mezon bot that monitors a source clan/channel for student English speaking video
 npm install
 ```
 
-2. Create `.env` from `.env.example`:
+2. *(For local Whisper STT — no Groq API needed)* Create a lightweight Python `.venv` and install `faster-whisper` (CTranslate2 `int8`, no PyTorch required):
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+3. Create `.env` from `.env.example`:
 
 ```bash
 cp .env.example .env
 ```
 
-3. Fill in your credentials and channel IDs in `.env`:
+4. Fill in your credentials and channel IDs in `.env`:
    - `MEZON_BOT_ID` & `MEZON_BOT_TOKEN` (from [Mezon Developer Portal](https://mezon.ai/developers))
    - `SOURCE_CLAN_ID` & `SOURCE_CHANNEL_ID` (channel where videos are posted)
    - `TARGET_CLAN_ID` & `TARGET_CHANNEL_ID` (channel where feedback is posted)
    - `SAEL_API_URL` (e.g. `https://mezon-ai.nccsoft.vn` or `http://127.0.0.1:8008`)
-   - `GROQ_API_KEY` (recommended — free key from `https://console.groq.com`)
+   - Leave `GROQ_API_KEY` empty to run 100% local with `faster-whisper` (`WHISPER_MODEL=small.en`), or set `GROQ_API_KEY` to use Groq `whisper-large-v3-turbo` with local fallback.
 
-4. Make sure the bot has been added to **both** the source and target clans/channels in Mezon.
+5. Make sure the bot has been added to **both** the source and target clans/channels in Mezon.
 
 ## Verify & Run
 

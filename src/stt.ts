@@ -80,6 +80,8 @@ export class WhisperSttClient {
           ...process.env,
           PYTHONUNBUFFERED: '1',
           WHISPER_MODEL: config.whisperModel,
+          WHISPER_CPU_THREADS: config.whisperCpuThreads,
+          WHISPER_COMPUTE_TYPE: config.whisperComputeType,
         },
         stdio: ['pipe', 'pipe', 'pipe'],
       });

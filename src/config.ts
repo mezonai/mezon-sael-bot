@@ -90,8 +90,10 @@ export const config = {
   whisperApiModel:
     process.env.WHISPER_API_MODEL?.trim() || (whisperApiUrl ? defaultWhisperApiModel(whisperApiUrl) : ''),
 
-  // Local Python Whisper fallback
-  whisperModel: process.env.WHISPER_MODEL || 'openai/whisper-base.en',
+  // Local Python faster-whisper (CTranslate2 int8) fallback/primary
+  whisperModel: process.env.WHISPER_MODEL || 'small.en',
+  whisperCpuThreads: process.env.WHISPER_CPU_THREADS || '4',
+  whisperComputeType: process.env.WHISPER_COMPUTE_TYPE || 'int8',
   pythonBin: detectPythonBin(),
   transcribeScript: path.resolve(__dirname, '..', 'transcribe.py'),
 

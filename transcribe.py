@@ -78,11 +78,16 @@ def _read_pcm16_mono_wav(wav_path: str) -> np.ndarray:
     """
     Read a 16 kHz mono PCM16 WAV using stdlib `wave` + `numpy` so `faster-whisper`
     bypasses `av.open(..., metadata_errors=...)` (avoids PyAV version mismatch on Ubuntu).
+    Gently normalizes peak amplitude so quiet child voices are not dropped by Silero VAD.
     """
     with wave.open(wav_path, "rb") as wf:
         if wf.getframerate() == 16000 and wf.getnchannels() == 1 and wf.getsampwidth() == 2:
             raw = wf.readframes(wf.getnframes())
-            return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            peak = float(np.max(np.abs(audio))) if audio.size > 0 else 0.0
+            if 0.005 < peak < 0.85:
+                audio = audio * min(6.0, 0.9 / peak)
+            return audio
     # Fallback to path string if non-standard WAV
     return wav_path  # type: ignore[return-value]
 
@@ -92,8 +97,13 @@ def transcribe_wav(model: WhisperModel, wav_path: str) -> dict:
     audio_input = _read_pcm16_mono_wav(wav_path)
     kwargs: dict = {
         "beam_size": 5,
+        # Soft VAD threshold (0.2) + generous padding (400ms) so quiet child speech isn't clipped
         "vad_filter": True,
-        "vad_parameters": {"min_silence_duration_ms": 500},
+        "vad_parameters": {
+            "threshold": 0.2,
+            "min_silence_duration_ms": 1000,
+            "speech_pad_ms": 400,
+        },
         "condition_on_previous_text": False,
     }
     if not MODEL_NAME.endswith(".en"):

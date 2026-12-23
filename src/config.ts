@@ -114,6 +114,12 @@ export const config = {
 
   saelApiUrl: (process.env.SAEL_API_URL || 'https://mezon-ai.nccsoft.vn').replace(/\/$/, ''),
 
+  // Optional OpenAI-compatible LLM (e.g. local Qwen4-35B on RTX 5090) for richer parent-friendly feedback
+  llmApiUrl: (process.env.LLM_API_URL || '').trim().replace(/\/$/, ''),
+  llmModel: (process.env.LLM_MODEL || 'local-inference-lab/Qwen4-35B-A3B-NVFP4').trim(),
+  llmApiKey: (process.env.LLM_API_KEY || '').trim(),
+  llmTimeoutMs: Math.max(5_000, Number(process.env.LLM_TIMEOUT_SEC || 30) * 1000),
+
   // Remote Whisper API (Groq free tier / self-hosted faster-whisper / OpenAI)
   whisperApiUrl,
   whisperApiKey,
@@ -127,9 +133,10 @@ export const config = {
   pythonBin: detectPythonBin(),
   transcribeScript: path.resolve(__dirname, '..', 'transcribe.py'),
 
-  maxVideoBytes: Number(process.env.MAX_VIDEO_MB || 100) * 1024 * 1024,
+  maxVideoBytes: Number(process.env.MAX_VIDEO_MB || 300) * 1024 * 1024,
   downloadTimeoutMs: 60_000,
-  cdnMaxWaitMs: Math.max(0, Number(process.env.CDN_MAX_WAIT_SEC) || 180) * 1000,
+  cdnMaxWaitMs: Math.max(0, Number(process.env.CDN_MAX_WAIT_SEC) || 300) * 1000,
+  hlsStallTimeoutMs: Math.max(10, Number(process.env.HLS_STALL_TIMEOUT_SEC) || 60) * 1000,
   saelTimeoutMs: 120_000,
   sttTimeoutMs: 180_000,
 };

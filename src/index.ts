@@ -9,7 +9,14 @@ import {
 } from './media';
 import { WhisperSttClient } from './stt';
 import { gradeWithSael } from './sael';
-import { formatFeedbackMessage, toMezonMessageContent } from './feedback';
+import { generateLlmFeedback } from './llm';
+import {
+  buildLlmFeedbackInput,
+  buildUserMentions,
+  formatFeedbackMessage,
+  formatPublicFeedbackSummary,
+  toMezonMessageContent,
+} from './feedback';
 
 type IncomingMessage = {
   sender_id?: string;
@@ -80,6 +87,46 @@ async function resolveChannelById(client: MezonClient, channelId: string) {
   return await client.channels.fetch(channelId);
 }
 
+async function sendDetailedDm(
+  client: MezonClient,
+  userId: string | undefined,
+  markedFeedback: string
+): Promise<boolean> {
+  if (!userId) return false;
+  try {
+    const user = client.users.get(userId) || (await client.users.fetch(userId));
+    if (!user) {
+      console.warn(`[Bot] DM skipped: user ${userId} not found`);
+      return false;
+    }
+
+    const contents = splitMessageContents(markedFeedback);
+    for (let i = 0; i < contents.length; i++) {
+      try {
+        await user.sendDM(contents[i]);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        // Mezon may return 403 "Must join channel" on a stale cached dmChannelId after reconnect
+        if (msg.toLowerCase().includes('must join channel')) {
+          (user as unknown as { dmChannelId?: string }).dmChannelId = '';
+          await new Promise((r) => setTimeout(r, 500));
+          await user.sendDM(contents[i]);
+        } else {
+          throw err;
+        }
+      }
+      if (i < contents.length - 1) {
+        await new Promise((r) => setTimeout(r, 300));
+      }
+    }
+    console.log(`[Bot] Sent detailed DM (${contents.length} chunk(s)) to user ${userId}`);
+    return true;
+  } catch (err) {
+    console.error(`[Bot] Failed to send DM to user ${userId}:`, err);
+    return false;
+  }
+}
+
 async function gradeResolvedAttachment(
   client: MezonClient,
   event: IncomingMessage,
@@ -89,6 +136,7 @@ async function gradeResolvedAttachment(
   t0: number
 ): Promise<void> {
   const studentName = event.display_name || event.username || event.sender_id || 'Unknown Student';
+  const mentionHandle = event.username || event.display_name || event.sender_id || 'bạn';
   const filename = att.filename || 'video.mp4';
 
   let cleanup: (() => Promise<void>) | undefined;
@@ -113,15 +161,39 @@ async function gradeResolvedAttachment(
       `[Bot] SAEL done (${totalElapsedMs} ms): status=${sael.inference_status}, PR=${sael.bands?.pronunciation}, FC=${sael.bands?.fluency}`
     );
 
-    // 5. Send formatted feedback to target channel (with Mezon native BOLD mk spans)
-    const feedback = formatFeedbackMessage({
+    // 4b. Optionally enrich feedback & 1–5 star ratings via local Qwen LLM (graceful fallback on failure)
+    const llmInput = buildLlmFeedbackInput({
+      transcript: referenceText,
+      sael,
+    });
+    const llm = llmInput ? await generateLlmFeedback(llmInput) : null;
+
+    // 5. Send full detailed feedback privately via DM to the sender
+    const gradedAt = new Date();
+    const detailedFeedback = formatFeedbackMessage({
       studentName,
       filename,
       transcript: referenceText,
       sael,
+      date: gradedAt,
+      llm,
     });
+    const dmDelivered = await sendDetailedDm(client, event.sender_id, detailedFeedback);
 
-    const contents = splitMessageContents(feedback);
+    // 6. Post short overall summary in target channel(s) with @mention noting details were DM'd
+    const publicSummary = formatPublicFeedbackSummary({
+      studentName,
+      mentionHandle,
+      filename,
+      transcript: referenceText,
+      sael,
+      date: gradedAt,
+      dmDelivered,
+      llm,
+    });
+    const publicContent = toMezonMessageContent(publicSummary);
+    const mentions = buildUserMentions(publicContent.t || '', event.sender_id, mentionHandle);
+
     for (const targetChannelId of targetChannelIds) {
       const targetChannel = await resolveChannelById(client, targetChannelId);
       if (!targetChannel) {
@@ -130,13 +202,8 @@ async function gradeResolvedAttachment(
         );
         continue;
       }
-      for (let i = 0; i < contents.length; i++) {
-        await targetChannel.send(contents[i]);
-        if (i < contents.length - 1) {
-          await new Promise((r) => setTimeout(r, 300));
-        }
-      }
-      console.log(`[Bot] Sent feedback (${contents.length} chunk(s)) to target channel ${targetChannelId}`);
+      await targetChannel.send(publicContent, mentions);
+      console.log(`[Bot] Sent public overall summary to target channel ${targetChannelId}`);
     }
   } catch (err) {
     console.error(`[Bot] Failed to grade "${filename}" from ${studentName}:`, err);
@@ -160,8 +227,8 @@ async function processAttachment(
   console.log(`[Bot] Attachment metadata:`, JSON.stringify(att));
 
   try {
-    // 1. Resolve video (HLS stream) or audio (direct buffer) from Mezon CDN concurrently
-    //    so waiting on slow HLS transcoding does not block other students' grading jobs.
+    // 1. Resolve & progressively stream video (fMP4 HLS segments) or audio concurrently
+    //    so waiting/streaming during upload does not block other students' grading jobs.
     const mediaSource = await resolveAttachmentMedia(
       client,
       event.channel_id!,
@@ -169,13 +236,20 @@ async function processAttachment(
       isVideoAttachment(att),
       config.maxVideoBytes,
       config.downloadTimeoutMs,
-      config.cdnMaxWaitMs
+      config.cdnMaxWaitMs,
+      config.hlsStallTimeoutMs
     );
 
     // 2. Serialize heavy processing (ffmpeg + Whisper + SAEL) through gradingQueue
-    const job = gradingQueue.then(() =>
-      gradeResolvedAttachment(client, event, att, targetChannelIds, mediaSource, t0)
-    );
+    const job = gradingQueue.then(async () => {
+      try {
+        await gradeResolvedAttachment(client, event, att, targetChannelIds, mediaSource, t0);
+      } finally {
+        if (mediaSource.kind === 'file') {
+          await mediaSource.cleanup();
+        }
+      }
+    });
     gradingQueue = job.catch(() => {});
     await job;
   } catch (err) {
@@ -189,6 +263,11 @@ async function main() {
     console.log(`[Bot] Route: source=${srcId} -> targets=[${tgtIds.join(', ')}]`);
   }
   console.log(`[Bot] SAEL API: ${config.saelApiUrl}`);
+  if (config.llmApiUrl) {
+    console.log(`[Bot] Feedback LLM: ${config.llmModel} @ ${config.llmApiUrl}`);
+  } else {
+    console.log(`[Bot] Feedback LLM: disabled (using built-in template)`);
+  }
   if (config.whisperApiUrl) {
     console.log(`[Bot] Whisper STT: remote API (${config.whisperApiModel} @ ${config.whisperApiUrl})`);
   } else {

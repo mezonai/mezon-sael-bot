@@ -80,13 +80,11 @@ export async function extractAudioToWav(
   try {
     let ffmpegArgs: string[];
 
-    if (source.kind === 'hls') {
+    if (source.kind === 'file') {
       ffmpegArgs = [
         '-y',
-        '-headers',
-        'Origin: https://mezon.ai\r\nReferer: https://mezon.ai/\r\nCache-Control: no-cache\r\n',
         '-i',
-        source.playlistUrl,
+        source.filePath,
         '-vn',
         '-ac',
         '1',

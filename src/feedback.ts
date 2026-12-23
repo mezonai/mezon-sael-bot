@@ -1,4 +1,5 @@
 import { EMarkdownType, type ChannelMessageContent } from 'mezon-sdk';
+import type { LlmFeedbackInput, LlmFeedbackOutput, LlmPhonemeSummary } from './llm';
 import type { SaelGradeResponse, SaelIncorrectItem } from './sael';
 
 const ISSUE_LABELS_FOR_PARENTS: Record<string, string> = {
@@ -305,14 +306,203 @@ function formatDateVi(date: Date = new Date()): string {
   return `${get('day')}/${get('month')}/${get('year')} ${get('hour')}:${get('minute')}`;
 }
 
+export type FeedbackParams = {
+  studentName: string;
+  mentionHandle: string;
+  filename: string;
+  transcript: string;
+  sael: SaelGradeResponse;
+  date?: Date;
+  llm?: LlmFeedbackOutput | null;
+};
+
+/**
+ * Builds the compact JSON payload sent to Qwen LLM (including PER, gop_median,
+ * WPM, rhythm_score, f0_std_semitones, adult IELTS bands, transcript, and top phoneme issues).
+ * Returns null if the video was rejected by validation gates (no LLM call needed).
+ */
+export function buildLlmFeedbackInput(params: {
+  transcript: string;
+  sael: SaelGradeResponse;
+}): LlmFeedbackInput | null {
+  const { transcript, sael } = params;
+  const status = sael.inference_status || sael.status || 'ok';
+  const aq = sael.audio_quality;
+
+  if (
+    status === 'non_english' ||
+    status === 'no_speech_detected' ||
+    status === 'poor_audio_quality' ||
+    aq?.status === 'rejected'
+  ) {
+    return null;
+  }
+
+  // Group top 6 recurring content-word phonemes compactly for the LLM
+  const grouped = new Map<string, { count: number; words: string[]; wordSet: Set<string> }>();
+  for (const item of sael.incorrectness || []) {
+    const phoneme = (item.phoneme || '').replace(/[0-9]/g, '').toUpperCase().trim();
+    if (!phoneme) continue;
+    const rawWord = (item.word || '').trim();
+    const normWord = normalizeWord(rawWord);
+    if (!normWord || normWord.length <= 2 || FUNCTION_WORDS.has(normWord)) continue;
+
+    let bucket = grouped.get(phoneme);
+    if (!bucket) {
+      bucket = { count: 0, words: [], wordSet: new Set<string>() };
+      grouped.set(phoneme, bucket);
+    }
+    bucket.count += 1;
+    if (!bucket.wordSet.has(normWord) && bucket.words.length < 6) {
+      bucket.wordSet.add(normWord);
+      bucket.words.push(rawWord);
+    }
+  }
+
+  const topPhonemes: LlmPhonemeSummary[] = Array.from(grouped.entries())
+    .sort((a, b) => b[1].count - a[1].count)
+    .slice(0, 6)
+    .map(([phoneme, info]) => ({
+      phoneme,
+      count: info.count,
+      words: info.words,
+    }));
+
+  const prComp = sael.components?.pronunciation;
+  const flComp = sael.components?.fluency;
+  const proComp = sael.components?.prosody;
+
+  // Cap transcript at 3000 chars so prompt stays well within max_model_len = 8192
+  const clippedTranscript =
+    transcript.length > 3000 ? `${transcript.slice(0, 2997)}...` : transcript;
+
+  return {
+    video_duration_s: aq?.metrics?.duration_s ?? null,
+    speech_duration_s: aq?.metrics?.speech_duration_s ?? null,
+    word_count: countWords(transcript),
+    acoustic_metrics: {
+      ielts_bands: {
+        pronunciation: sael.bands?.pronunciation ?? null,
+        fluency: sael.bands?.fluency ?? null,
+      },
+      pronunciation: {
+        phone_error_rate: prComp?.phone_error_rate ?? null,
+        gop_median: prComp?.gop_median ?? null,
+      },
+      fluency: {
+        words_per_minute_text: flComp?.words_per_minute_text ?? null,
+      },
+      prosody: {
+        rhythm_score: proComp?.rhythm_score ?? null,
+        f0_std_semitones: proComp?.f0_std_semitones ?? null,
+      },
+    },
+    audio_warnings: aq?.status === 'warning' && aq.issues ? aq.issues : [],
+    transcript: clippedTranscript,
+    top_phoneme_issues: topPhonemes,
+  };
+}
+
+/**
+ * Computes Mezon mention spans `[s, e)` for every occurrence of `@<mentionHandle>` in `plainText`.
+ */
+export function buildUserMentions(
+  plainText: string,
+  userId: string | undefined,
+  mentionHandle: string
+): Array<{ user_id: string; username: string; s: number; e: number }> {
+  if (!userId || !mentionHandle) return [];
+  const token = `@${mentionHandle}`;
+  const mentions: Array<{ user_id: string; username: string; s: number; e: number }> = [];
+  let idx = plainText.indexOf(token);
+  while (idx >= 0) {
+    mentions.push({
+      user_id: userId,
+      username: mentionHandle,
+      s: idx,
+      e: idx + token.length,
+    });
+    idx = plainText.indexOf(token, idx + token.length);
+  }
+  return mentions;
+}
+
+/**
+ * Short, public summary posted in the shared channel.
+ * Mentions the sender and lets them know detailed comments & pronunciation tips were sent via DM.
+ */
+export function formatPublicFeedbackSummary(
+  params: FeedbackParams & { dmDelivered: boolean }
+): string {
+  const { mentionHandle, filename, transcript, sael, date, dmDelivered } = params;
+  const status = sael.inference_status || sael.status || 'ok';
+  const aq = sael.audio_quality;
+
+  const lines: string[] = [];
+  lines.push(`🌟 Nhận xét bài tập nói tiếng Anh của bé`);
+  lines.push(`👶 @${mentionHandle} | 📅 ${formatDateVi(date)} | 🎬 Video: ${filename}`);
+
+  const dmNotice = dmDelivered
+    ? `📩 Nhận xét chi tiết các câu cần chỉnh và hướng dẫn sửa phát âm đã được gửi qua tin nhắn riêng (DM) cho @${mentionHandle} nhé!`
+    : `⚠️ Hệ thống chưa gửi được tin nhắn riêng (DM) cho @${mentionHandle} — vui lòng kiểm tra cài đặt nhận tin nhắn từ bot nhé.`;
+
+  if (
+    status === 'non_english' ||
+    status === 'no_speech_detected' ||
+    status === 'poor_audio_quality' ||
+    aq?.status === 'rejected'
+  ) {
+    lines.push('');
+    lines.push(
+      status === 'non_english'
+        ? `💬 Video này hệ thống chưa nhận diện rõ tiếng Anh.`
+        : `💬 Video này âm thanh chưa đủ rõ để chấm điểm.`
+    );
+    lines.push(dmNotice);
+    return lines.join('\n');
+  }
+
+  const speechDur = aq?.metrics?.speech_duration_s;
+  const wordCount = countWords(transcript);
+  const fallbackRatings = computeKidRatings(sael, wordCount);
+  const clarityStars = params.llm?.stars.pronunciation_clarity ?? fallbackRatings.clarityStars;
+  const fluencyStars = params.llm?.stars.fluency_and_rhythm ?? fallbackRatings.fluencyStars;
+  const intonationStars = params.llm?.stars.intonation_and_expression ?? fallbackRatings.intonationStars;
+
+  lines.push('');
+  if (params.llm?.public_praise) {
+    lines.push(`💖 ${params.llm.public_praise}`);
+  } else if (speechDur !== undefined && speechDur >= 10) {
+    lines.push(
+      `💖 Bé đã hoàn thành tốt bài tập nói dài ${formatDurationVi(speechDur)}${wordCount >= 5 ? ` (~${wordCount} từ)` : ''}!`
+    );
+  } else {
+    lines.push(`💖 Bé đã rất tự tin hoàn thành video thực hành nói tiếng Anh!`);
+  }
+
+  lines.push('');
+  lines.push(`🎯 Đánh giá tổng quan (tham khảo cho bé):`);
+  lines.push(`• Độ rõ phát âm: ${stars(clarityStars)} (${starLabel(clarityStars)})`);
+  lines.push(`• Độ trôi chảy & nhịp đọc: ${stars(fluencyStars)} (${starLabel(fluencyStars)})`);
+  lines.push(`• Ngữ điệu & biểu cảm: ${stars(intonationStars)} (${starLabel(intonationStars)})`);
+
+  lines.push('');
+  lines.push(dmNotice);
+  return lines.join('\n');
+}
+
+/**
+ * Full detailed feedback sent privately to the user via Mezon DM.
+ */
 export function formatFeedbackMessage(params: {
   studentName: string;
   filename: string;
   transcript: string;
   sael: SaelGradeResponse;
   date?: Date;
+  llm?: LlmFeedbackOutput | null;
 }): string {
-  const { studentName, filename, transcript, sael, date } = params;
+  const { studentName, filename, transcript, sael, date, llm } = params;
   const status = sael.inference_status || sael.status || 'ok';
   const aq = sael.audio_quality;
 
@@ -349,29 +539,36 @@ export function formatFeedbackMessage(params: {
   const rhythm = sael.components?.prosody?.rhythm_score;
   const wordCount = countWords(transcript);
 
-  const { clarityStars, fluencyStars, intonationStars } = computeKidRatings(sael, wordCount);
+  const fallbackRatings = computeKidRatings(sael, wordCount);
+  const clarityStars = llm?.stars.pronunciation_clarity ?? fallbackRatings.clarityStars;
+  const fluencyStars = llm?.stars.fluency_and_rhythm ?? fallbackRatings.fluencyStars;
+  const intonationStars = llm?.stars.intonation_and_expression ?? fallbackRatings.intonationStars;
 
   const praises: string[] = [];
-  if (speechDur !== undefined && speechDur >= 45) {
-    praises.push(
-      `• Bé rất chăm chỉ và kiên trì — đã nói/đọc liên tục khoảng ${formatDurationVi(speechDur)}${wordCount >= 10 ? ` (~${wordCount} từ)` : ''}!`
-    );
-  } else if (speechDur !== undefined && speechDur >= 10) {
-    praises.push(
-      `• Bé đã hoàn thành tốt bài tập nói dài ${formatDurationVi(speechDur)}${wordCount >= 5 ? ` (~${wordCount} từ)` : ''}!`
-    );
-  }
+  if (llm?.dm_praise && llm.dm_praise.length > 0) {
+    for (const p of llm.dm_praise) praises.push(`• ${p}`);
+  } else {
+    if (speechDur !== undefined && speechDur >= 45) {
+      praises.push(
+        `• Bé rất chăm chỉ và kiên trì — đã nói/đọc liên tục khoảng ${formatDurationVi(speechDur)}${wordCount >= 10 ? ` (~${wordCount} từ)` : ''}!`
+      );
+    } else if (speechDur !== undefined && speechDur >= 10) {
+      praises.push(
+        `• Bé đã hoàn thành tốt bài tập nói dài ${formatDurationVi(speechDur)}${wordCount >= 5 ? ` (~${wordCount} từ)` : ''}!`
+      );
+    }
 
-  if ((typeof f0Std === 'number' && f0Std >= 3.5) || (typeof rhythm === 'number' && rhythm >= 80)) {
-    praises.push(`• Giọng bé có ngữ điệu và nhịp đọc rất sinh động, tự nhiên (không bị đọc đều đều).`);
-  }
+    if ((typeof f0Std === 'number' && f0Std >= 3.5) || (typeof rhythm === 'number' && rhythm >= 80)) {
+      praises.push(`• Giọng bé có ngữ điệu và nhịp đọc rất sinh động, tự nhiên (không bị đọc đều đều).`);
+    }
 
-  if (typeof wpm === 'number' && wpm >= 45 && wpm <= 130) {
-    praises.push(`• Tốc độ đọc vừa phải (~${Math.round(wpm)} từ/phút), rõ chữ và dễ nghe.`);
-  }
+    if (typeof wpm === 'number' && wpm >= 45 && wpm <= 130) {
+      praises.push(`• Tốc độ đọc vừa phải (~${Math.round(wpm)} từ/phút), rõ chữ và dễ nghe.`);
+    }
 
-  if (praises.length === 0) {
-    praises.push(`• Bé rất tự tin khi quay video thực hành nói tiếng Anh!`);
+    if (praises.length === 0) {
+      praises.push(`• Bé rất tự tin khi quay video thực hành nói tiếng Anh!`);
+    }
   }
 
   lines.push('');
@@ -384,8 +581,25 @@ export function formatFeedbackMessage(params: {
   lines.push(`• Độ trôi chảy & nhịp đọc: ${stars(fluencyStars)} (${starLabel(fluencyStars)})`);
   lines.push(`• Ngữ điệu & biểu cảm: ${stars(intonationStars)} (${starLabel(intonationStars)})`);
 
-  const { tipLines, targetWords } = selectFocusedPhonemes(sael.incorrectness, clarityStars);
-  const highlightedSentences = buildHighlightedSentences(transcript, targetWords, 8);
+  let highlightedSentences: string[];
+  let tipLines: string[];
+
+  if (llm) {
+    const selected = selectFocusedPhonemes(sael.incorrectness, clarityStars);
+    // Ensure every LLM sentence actually has **word** bold markers (auto-highlight if LLM forgot)
+    highlightedSentences = llm.practice_sentences.map((s) => {
+      if (s.includes('**') || selected.targetWords.size === 0) return `• ${s}`;
+      const autoBolded = s.replace(/[A-Za-z][A-Za-z']*/g, (token) =>
+        selected.targetWords.has(normalizeWord(token)) ? `**${token}**` : token
+      );
+      return `• ${autoBolded}`;
+    });
+    tipLines = llm.pronunciation_tips.map((t) => `• ${t}`);
+  } else {
+    const selected = selectFocusedPhonemes(sael.incorrectness, clarityStars);
+    highlightedSentences = buildHighlightedSentences(transcript, selected.targetWords, 8);
+    tipLines = selected.tipLines;
+  }
 
   if (highlightedSentences.length > 0) {
     lines.push('');
@@ -406,7 +620,10 @@ export function formatFeedbackMessage(params: {
     lines.push(`💡 Phát âm của bé đã rất rõ ràng và tự nhiên, hầu như không có lỗi đáng kể!`);
   }
 
-  if (aq?.status === 'warning' && aq.issues?.length) {
+  if (llm?.closing_note) {
+    lines.push('');
+    lines.push(`✨ ${llm.closing_note}`);
+  } else if (aq?.status === 'warning' && aq.issues?.length) {
     lines.push('');
     lines.push(`🔊 Góp ý nhỏ khi quay video lần sau:`);
     for (const r of summarizeIssuesForParents(aq.issues)) {

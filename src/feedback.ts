@@ -99,7 +99,7 @@ function countWords(text: string): number {
   return text.trim() ? text.trim().split(/\s+/).length : 0;
 }
 
-function computeKidRatings(sael: SaelGradeResponse, wordCount: number) {
+function computeKidRatings(sael: SaelGradeResponse) {
   const prComp = sael.components?.pronunciation;
   const flComp = sael.components?.fluency;
   const proComp = sael.components?.prosody;
@@ -109,20 +109,16 @@ function computeKidRatings(sael: SaelGradeResponse, wordCount: number) {
   const adultPr = sael.bands?.pronunciation;
   let clarityStars = 3;
   if (typeof per === 'number') {
-    if (per <= 0.25) clarityStars = 5;
-    else if (per <= 0.45) clarityStars = 4;
-    else if (per <= 0.7) clarityStars = 3;
-    else clarityStars = 2;
+    if (per <= 0.12 && (typeof gopMed !== 'number' || gopMed >= -0.3)) clarityStars = 5;
+    else if (per <= 0.3) clarityStars = 4;
+    else if (per <= 0.55) clarityStars = 3;
+    else if (per <= 0.8) clarityStars = 2;
+    else clarityStars = 1;
   } else if (typeof adultPr === 'number') {
-    if (adultPr >= 5.0) clarityStars = 5;
-    else if (adultPr >= 3.5) clarityStars = 4;
-    else clarityStars = 3;
-  }
-  if (typeof gopMed === 'number' && gopMed >= -1.5 && clarityStars < 5) {
-    clarityStars += 1;
-  }
-  if (wordCount >= 20 && clarityStars < 3) {
-    clarityStars = 3;
+    if (adultPr >= 6.5) clarityStars = 5;
+    else if (adultPr >= 4.5) clarityStars = 4;
+    else if (adultPr >= 3.0) clarityStars = 3;
+    else clarityStars = 2;
   }
 
   const wpm = flComp?.words_per_minute_text;
@@ -130,22 +126,27 @@ function computeKidRatings(sael: SaelGradeResponse, wordCount: number) {
   let fluencyStars = 3;
   if (typeof wpm === 'number' && wpm > 0) {
     const effectiveWpm = wpm > 170 ? 90 : wpm;
-    if (effectiveWpm >= 85) fluencyStars = 5;
-    else if (effectiveWpm >= 55) fluencyStars = 4;
-    else if (effectiveWpm >= 35) fluencyStars = 3;
-    else fluencyStars = 2;
-  }
-  if (typeof rhythm === 'number' && rhythm >= 85 && fluencyStars < 4) {
-    fluencyStars = 4;
+    if (effectiveWpm >= 105 && (typeof rhythm !== 'number' || rhythm >= 70)) fluencyStars = 5;
+    else if (effectiveWpm >= 75 || (effectiveWpm >= 60 && typeof rhythm === 'number' && rhythm >= 82)) {
+      fluencyStars = 4;
+    } else if (effectiveWpm >= 45) fluencyStars = 3;
+    else if (effectiveWpm >= 25) fluencyStars = 2;
+    else fluencyStars = 1;
   }
 
   const f0Std = proComp?.f0_std_semitones;
-  let intonationStars = 4;
+  let intonationStars = 3;
   if (typeof f0Std === 'number') {
-    if (f0Std >= 4.5) intonationStars = 5;
-    else if (f0Std >= 2.8) intonationStars = 4;
-    else if (f0Std >= 1.5) intonationStars = 3;
+    if (f0Std >= 6.5 && (typeof rhythm !== 'number' || rhythm >= 70)) intonationStars = 5;
+    else if (f0Std >= 3.8) intonationStars = 4;
+    else if (f0Std >= 2.0) intonationStars = 3;
     else intonationStars = 2;
+  }
+
+  // Never award 5 stars on fluency/intonation when pronunciation is <= 3 stars
+  if (clarityStars <= 3) {
+    fluencyStars = Math.min(fluencyStars, 4);
+    intonationStars = Math.min(intonationStars, 4);
   }
 
   return { clarityStars, fluencyStars, intonationStars };
@@ -362,11 +363,16 @@ export function buildLlmFeedbackInput(params: {
   const topPhonemes: LlmPhonemeSummary[] = Array.from(grouped.entries())
     .sort((a, b) => b[1].count - a[1].count)
     .slice(0, 6)
-    .map(([phoneme, info]) => ({
-      phoneme,
-      count: info.count,
-      words: info.words,
-    }));
+    .map(([phoneme, info]) => {
+      const guide = PHONEME_GUIDE[phoneme];
+      return {
+        phoneme,
+        guide_label: guide?.label,
+        guide_tip: guide?.tip,
+        count: info.count,
+        words: info.words,
+      };
+    });
 
   const prComp = sael.components?.pronunciation;
   const flComp = sael.components?.fluency;
@@ -464,7 +470,7 @@ export function formatPublicFeedbackSummary(
 
   const speechDur = aq?.metrics?.speech_duration_s;
   const wordCount = countWords(transcript);
-  const fallbackRatings = computeKidRatings(sael, wordCount);
+  const fallbackRatings = computeKidRatings(sael);
   const clarityStars = params.llm?.stars.pronunciation_clarity ?? fallbackRatings.clarityStars;
   const fluencyStars = params.llm?.stars.fluency_and_rhythm ?? fallbackRatings.fluencyStars;
   const intonationStars = params.llm?.stars.intonation_and_expression ?? fallbackRatings.intonationStars;
@@ -539,7 +545,7 @@ export function formatFeedbackMessage(params: {
   const rhythm = sael.components?.prosody?.rhythm_score;
   const wordCount = countWords(transcript);
 
-  const fallbackRatings = computeKidRatings(sael, wordCount);
+  const fallbackRatings = computeKidRatings(sael);
   const clarityStars = llm?.stars.pronunciation_clarity ?? fallbackRatings.clarityStars;
   const fluencyStars = llm?.stars.fluency_and_rhythm ?? fallbackRatings.fluencyStars;
   const intonationStars = llm?.stars.intonation_and_expression ?? fallbackRatings.intonationStars;
@@ -586,15 +592,35 @@ export function formatFeedbackMessage(params: {
 
   if (llm) {
     const selected = selectFocusedPhonemes(sael.incorrectness, clarityStars);
-    // Ensure every LLM sentence actually has **word** bold markers (auto-highlight if LLM forgot)
-    highlightedSentences = llm.practice_sentences.map((s) => {
-      if (s.includes('**') || selected.targetWords.size === 0) return `• ${s}`;
-      const autoBolded = s.replace(/[A-Za-z][A-Za-z']*/g, (token) =>
-        selected.targetWords.has(normalizeWord(token)) ? `**${token}**` : token
-      );
-      return `• ${autoBolded}`;
-    });
     tipLines = llm.pronunciation_tips.map((t) => `• ${t}`);
+
+    // Extract all English example words quoted in pronunciation_tips (e.g. "little", "train")
+    // so bolded words in practice_sentences match pronunciation_tips 1-to-1 with whole-word bolding.
+    const tipWords = new Set<string>();
+    for (const tip of llm.pronunciation_tips) {
+      for (const m of tip.matchAll(/["“”]([A-Za-z][A-Za-z']{1,})["“”]/g)) {
+        const w = normalizeWord(m[1]);
+        if (w.length >= 2) tipWords.add(w);
+      }
+    }
+
+    const wordsToBold = tipWords.size > 0 ? tipWords : selected.targetWords;
+    highlightedSentences = llm.practice_sentences
+      .map((s) => {
+        // Strip any partial/stray ** markers (e.g. wago**n**, fla**g**) before re-bolding whole words
+        const plain = s.replace(/\*\*/g, '');
+        if (wordsToBold.size === 0) return s.includes('**') ? `• ${s}` : '';
+        let boldCount = 0;
+        const synced = plain.replace(/[A-Za-z][A-Za-z']*/g, (token) => {
+          if (wordsToBold.has(normalizeWord(token))) {
+            boldCount += 1;
+            return `**${token}**`;
+          }
+          return token;
+        });
+        return boldCount > 0 ? `• ${synced}` : '';
+      })
+      .filter(Boolean);
   } else {
     const selected = selectFocusedPhonemes(sael.incorrectness, clarityStars);
     highlightedSentences = buildHighlightedSentences(transcript, selected.targetWords, 8);

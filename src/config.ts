@@ -96,7 +96,18 @@ function parseChannelRoutes(): Map<string, string[]> {
   return routes;
 }
 
+function parseIdSet(raw: string | undefined): Set<string> {
+  const set = new Set<string>();
+  if (!raw) return set;
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim();
+    if (trimmed) set.add(trimmed);
+  }
+  return set;
+}
+
 const channelRoutes = parseChannelRoutes();
+const gradeCommandUserIds = parseIdSet(process.env.GRADE_COMMAND_USER_IDS);
 const whisperApiKey = (process.env.WHISPER_API_KEY || process.env.GROQ_API_KEY || '').trim();
 const whisperApiUrl = resolveWhisperApiUrl(process.env.WHISPER_API_URL || '', whisperApiKey);
 
@@ -109,6 +120,8 @@ export const config = {
 
   /** Map of sourceChannelId -> targetChannelIds[] */
   channelRoutes,
+  /** Optional allowlist of user IDs allowed to run `!grade` / `!cham` (empty = anyone) */
+  gradeCommandUserIds,
   sourceClanId: process.env.SOURCE_CLAN_ID?.trim() || '',
   targetClanId: process.env.TARGET_CLAN_ID?.trim() || '',
 
@@ -136,7 +149,7 @@ export const config = {
   maxVideoBytes: Number(process.env.MAX_VIDEO_MB || 300) * 1024 * 1024,
   downloadTimeoutMs: 60_000,
   cdnMaxWaitMs: Math.max(0, Number(process.env.CDN_MAX_WAIT_SEC) || 300) * 1000,
-  hlsStallTimeoutMs: Math.max(10, Number(process.env.HLS_STALL_TIMEOUT_SEC) || 60) * 1000,
+  hlsStallTimeoutMs: Math.max(10, Number(process.env.HLS_STALL_TIMEOUT_SEC) || 100) * 1000,
   saelTimeoutMs: 120_000,
   sttTimeoutMs: 180_000,
 };

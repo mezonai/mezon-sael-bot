@@ -7,7 +7,7 @@ import type { MezonClient } from 'mezon-sdk';
 const LIFETIME_MS = 5 * 60 * 60 * 1000;
 const RENEW_BEFORE_MS = 10 * 60 * 1000;
 const DEFAULT_MAX_WAIT_MS = 300_000;
-const DEFAULT_STALL_TIMEOUT_MS = 100_000;
+const DEFAULT_STALL_TIMEOUT_MS = 60_000;
 const ABSOLUTE_STREAM_CAP_MS = 15 * 60 * 1000;
 const INITIAL_BACKOFF_MS = [1_500, 2_500, 4_000, 6_000, 8_000, 10_000, 15_000];
 const STREAM_POLL_MS = 2_000;
@@ -258,20 +258,13 @@ export async function streamHlsToTempFile(
     timeoutMs: number;
     initialWaitMs?: number;
     stallTimeoutMs?: number;
-    /** Optional fallback checked while waiting for HLS to appear (handles non-HLS direct video uploads) */
-    tryDirect?: () => Promise<Buffer | null>;
   }
-): Promise<
-  | { kind: 'file'; filePath: string; totalBytes: number; segmentCount: number; cleanup: () => Promise<void> }
-  | { kind: 'buffer'; bytes: Buffer }
-  | null
-> {
+): Promise<{ filePath: string; totalBytes: number; segmentCount: number; cleanup: () => Promise<void> } | null> {
   const {
     maxBytes,
     timeoutMs,
     initialWaitMs = DEFAULT_MAX_WAIT_MS,
     stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS,
-    tryDirect,
   } = options;
 
   const masterUrl = `${hlsBaseUrl}/master.m3u8`;
@@ -388,7 +381,6 @@ export async function streamHlsToTempFile(
             `[HLS] Completed stream: ${downloadedSegUrls.size} segment(s), ${(totalBytes / 1024 / 1024).toFixed(1)} MB in ${elapsedS}s`
           );
           return {
-            kind: 'file',
             filePath: streamPath!,
             totalBytes,
             segmentCount: downloadedSegUrls.size,
@@ -437,30 +429,11 @@ export async function streamHlsToTempFile(
 
       const now = Date.now();
 
-      // Until the FIRST actual media segment (seg00000.m4s) arrives, wait up to `initialWaitMs`
-      // (Mezon can upload `init.mp4` early and take >60s before `seg00000.m4s` lands on S3).
-      if (downloadedSegUrls.size === 0) {
-        // Some Mezon clients upload videos directly to S3 without creating an `/hls/` folder.
-        // While HLS hasn't started yet, periodically re-check the signed direct URL as well.
-        if (!startedStreaming && tryDirect && initialAttempt > 0) {
-          const directBytes = await tryDirect();
-          if (directBytes) {
-            await cleanup();
-            const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
-            console.log(
-              `[CDN] Direct video ready after ${elapsedSec}s (${(directBytes.length / 1024 / 1024).toFixed(1)} MB, no HLS)`
-            );
-            return { kind: 'buffer', bytes: directBytes };
-          }
-        }
-
+      // If we haven't seen ANY HLS artifact yet, respect initialWaitMs and return null so caller can report/fallback
+      if (!startedStreaming) {
         if (now - startedAt >= initialWaitMs) {
           await cleanup();
           return null;
-        }
-        if (startedStreaming) {
-          await new Promise((r) => setTimeout(r, STREAM_POLL_MS));
-          continue;
         }
         const waitMs =
           INITIAL_BACKOFF_MS[Math.min(initialAttempt, INITIAL_BACKOFF_MS.length - 1)];
@@ -469,21 +442,23 @@ export async function streamHlsToTempFile(
         continue;
       }
 
-      // Once segments ARE arriving, use `stallTimeoutMs` (resets on every new segment)
+      // If we ARE streaming and haven't seen any new segment or ENDLIST for `stallTimeoutMs`:
       if (now - lastProgressAt >= stallTimeoutMs) {
-        if (streamPath) {
+        if (downloadedSegUrls.size > 0 && streamPath) {
           console.warn(
             `[HLS] No new segments for ${(stallTimeoutMs / 1000).toFixed(0)}s after ${downloadedSegUrls.size} segment(s); proceeding with downloaded stream.`
           );
           await closeHandle();
           return {
-            kind: 'file',
             filePath: streamPath,
             totalBytes,
             segmentCount: downloadedSegUrls.size,
             cleanup,
           };
         }
+        throw new Error(
+          `HLS stream stalled after ${(stallTimeoutMs / 1000).toFixed(0)}s with 0 segments for ${hlsBaseUrl}`
+        );
       }
 
       await new Promise((r) => setTimeout(r, STREAM_POLL_MS));
@@ -492,7 +467,6 @@ export async function streamHlsToTempFile(
     if (downloadedSegUrls.size > 0 && streamPath) {
       await closeHandle();
       return {
-        kind: 'file',
         filePath: streamPath,
         totalBytes,
         segmentCount: downloadedSegUrls.size,
@@ -538,23 +512,22 @@ async function attemptDirectDownload(
   channelId: string,
   url: string,
   timeoutMs: number,
-  noCache: boolean
+  forceFreshSig: boolean
 ): Promise<DirectAttemptResult> {
-  const sig = url.includes('?') ? null : await getCdnSignature(client, channelId, false);
-  // IMPORTANT: Never append `&nocache=` to a signed Mezon CDN URL — Mezon validates the raw
-  // query string as the signature, so extra query params trigger HTTP 403. Use NO_CACHE_HEADERS instead.
-  const targetUrl = sig ? signedCdnUrl(url, sig) : noCache ? uncachedUrl(url) : url;
-  let result = await tryFetchDirect(targetUrl, timeoutMs, noCache);
+  const sig = url.includes('?') ? null : await getCdnSignature(client, channelId, forceFreshSig);
+  let targetUrl = sig ? signedCdnUrl(url, sig) : forceFreshSig ? uncachedUrl(url) : url;
+  let result = await tryFetchDirect(targetUrl, timeoutMs, forceFreshSig);
 
-  if (!result.ok && sig && !noCache) {
+  if (!result.ok && sig && !forceFreshSig) {
     const rawRes = await tryFetchDirect(url, timeoutMs, false);
     if (rawRes.ok) return rawRes;
   }
 
-  if (result.status === 401 || result.status === 403) {
+  if (!forceFreshSig && (result.status === 401 || result.status === 403)) {
     const freshSig = await getCdnSignature(client, channelId, true);
     if (freshSig) {
-      result = await tryFetchDirect(signedCdnUrl(url, freshSig), timeoutMs, true);
+      targetUrl = signedCdnUrl(url, freshSig);
+      result = await tryFetchDirect(targetUrl, timeoutMs, true);
     }
   }
 
@@ -590,32 +563,19 @@ export async function resolveAttachmentMedia(
       return { kind: 'buffer', bytes: buf };
     }
 
-    let lastDirectStatus = formatStatus(quickDirect.status, quickDirect.error);
     const streamed = await streamHlsToTempFile(hlsBaseUrl, {
       maxBytes,
       timeoutMs,
       initialWaitMs: maxWaitMs,
       stallTimeoutMs,
-      tryDirect: async () => {
-        const res = await attemptDirectDownload(client, channelId, url, timeoutMs, true);
-        if (!res.ok) {
-          lastDirectStatus = formatStatus(res.status, res.error);
-          return null;
-        }
-        lastDirectStatus = `HTTP ${res.status}`;
-        return await readValidatedBuffer(res.res, maxBytes);
-      },
     });
     if (streamed) {
-      if (streamed.kind === 'buffer') {
-        return { kind: 'buffer', bytes: streamed.bytes };
-      }
       return { kind: 'file', filePath: streamed.filePath, cleanup: streamed.cleanup };
     }
 
     const totalSec = ((Date.now() - startedAt) / 1000).toFixed(1);
     throw new Error(
-      `HLS stream not available after ${totalSec}s (direct=${lastDirectStatus}) for ${safeUrlLabel(url)}`
+      `HLS stream not available after ${totalSec}s (direct=${formatStatus(quickDirect.status, quickDirect.error)}) for ${safeUrlLabel(url)}`
     );
   }
 

@@ -17,12 +17,6 @@ import {
   formatPublicFeedbackSummary,
   toMezonMessageContent,
 } from './feedback';
-import {
-  GRADE_COMMAND_USAGE,
-  parseGradeCommand,
-  type GradeCommandTarget,
-} from './command';
-import { MediaMessageStore } from './mediaStore';
 
 type IncomingMessage = {
   sender_id?: string;
@@ -34,11 +28,9 @@ type IncomingMessage = {
   id?: string;
   content?: { t?: string } | string;
   attachments?: MezonAttachment[];
-  references?: Array<{ message_ref_id?: string }>;
 };
 
 const whisper = new WhisperSttClient();
-const mediaStore = new MediaMessageStore();
 const processedKeys = new Set<string>();
 let gradingQueue: Promise<void> = Promise.resolve();
 
@@ -265,162 +257,6 @@ async function processAttachment(
   }
 }
 
-async function replyToCommand(
-  client: MezonClient,
-  event: IncomingMessage,
-  markedText: string
-): Promise<void> {
-  const content = toMezonMessageContent(markedText);
-  try {
-    if (event.channel_id) {
-      const ch = await resolveChannelById(client, event.channel_id);
-      if (ch) {
-        const msgId = event.message_id || event.id;
-        const cachedMsg = msgId ? ch.messages.get(msgId) : undefined;
-        if (cachedMsg) {
-          await cachedMsg.reply(content);
-          return;
-        }
-        await ch.send(content);
-        return;
-      }
-    }
-    if (event.sender_id) {
-      await sendDetailedDm(client, event.sender_id, markedText);
-    }
-  } catch (err) {
-    console.error('[Bot] Failed to send command reply:', err);
-  }
-}
-
-async function handleGradeCommand(
-  client: MezonClient,
-  event: IncomingMessage,
-  target: GradeCommandTarget | null,
-  parseError?: string
-): Promise<void> {
-  if (
-    config.gradeCommandUserIds.size > 0 &&
-    (!event.sender_id || !config.gradeCommandUserIds.has(event.sender_id))
-  ) {
-    await replyToCommand(client, event, '⛔ Bạn không có quyền sử dụng lệnh chấm lại video.');
-    return;
-  }
-
-  if (!target) {
-    await replyToCommand(client, event, parseError || GRADE_COMMAND_USAGE);
-    return;
-  }
-
-  console.log(
-    `[Bot] Manual !grade (${target.source}) requested by ${event.username || event.sender_id} for channel=${target.channelId}, message=${target.messageId}`
-  );
-
-  let mediaAttachments: MezonAttachment[] = [];
-  let senderId: string | undefined;
-  let senderUsername = '';
-  let senderDisplayName = '';
-  let targetClanId = target.clanId;
-  let targetContent: IncomingMessage['content'];
-
-  // 1. Check our dedicated mediaStore first (immune to Mezon's presign_finish update wiping attachments)
-  const stored = mediaStore.get(target.channelId, target.messageId);
-  if (stored) {
-    mediaAttachments = stored.attachments.filter(isSupportedMediaAttachment);
-    senderId = stored.senderId;
-    senderUsername = stored.username || '';
-    senderDisplayName = stored.displayName || '';
-    targetClanId = stored.clanId || targetClanId;
-    targetContent = stored.caption ? { t: stored.caption } : undefined;
-  } else {
-    // 2. Fall back to mezon-sdk's channel message cache / SQLite DB
-    let targetChannel: Awaited<ReturnType<typeof resolveChannelById>> | null = null;
-    try {
-      targetChannel = await resolveChannelById(client, target.channelId);
-    } catch (err) {
-      console.warn(`[Bot] !grade failed to resolve channel ${target.channelId}:`, err);
-    }
-
-    if (!targetChannel) {
-      await replyToCommand(
-        client,
-        event,
-        `⚠️ Không truy cập được channel \`${target.channelId}\`. Hãy chắc chắn bot đã được thêm vào channel đó.`
-      );
-      return;
-    }
-
-    let targetMsg: Awaited<ReturnType<typeof targetChannel.messages.fetch>>;
-    try {
-      targetMsg = await targetChannel.messages.fetch(target.messageId);
-    } catch (err) {
-      console.warn(
-        `[Bot] !grade message ${target.messageId} not found in cache for channel ${target.channelId}:`,
-        err
-      );
-      await replyToCommand(
-        client,
-        event,
-        '⚠️ Không tìm thấy tin nhắn này trong bộ nhớ tạm của bot (có thể tin nhắn được gửi lúc bot đang tắt hoặc trước khi bot vào channel). Vui lòng gửi lại video để bot chấm nhé!'
-      );
-      return;
-    }
-
-    mediaAttachments = ((targetMsg.attachments || []) as MezonAttachment[]).filter(
-      isSupportedMediaAttachment
-    );
-    senderId = targetMsg.sender_id;
-    senderUsername = targetMsg.username || '';
-    targetClanId = targetMsg.clan_id || targetClanId;
-    targetContent = targetMsg.content as IncomingMessage['content'];
-  }
-
-  if (mediaAttachments.length === 0) {
-    await replyToCommand(client, event, '⚠️ Tin nhắn này không có file video hoặc audio hợp lệ để chấm.');
-    return;
-  }
-
-  // Resolve display_name/username from client.users if not already stored
-  if (senderId && (!senderUsername || !senderDisplayName)) {
-    try {
-      const u = client.users.get(senderId) || (await client.users.fetch(senderId));
-      if (u) {
-        senderUsername = senderUsername || u.username || '';
-        senderDisplayName = senderDisplayName || u.clan_nick || u.display_name || u.username || '';
-      }
-    } catch {
-      // Fall back to senderId if user lookup fails
-    }
-  }
-
-  const targetChannelIds =
-    config.channelRoutes.get(target.channelId) ??
-    (event.channel_id ? config.channelRoutes.get(event.channel_id) : undefined) ?? [target.channelId];
-
-  const filenames = mediaAttachments.map((a) => a.filename || 'video').join(', ');
-  const senderLabel = senderDisplayName || senderUsername || senderId || 'học viên';
-  await replyToCommand(
-    client,
-    event,
-    `⏳ Đã nhận yêu cầu chấm lại ${mediaAttachments.length} video (**${filenames}**) của **${senderLabel}**. Kết quả sẽ được gửi ngay sau khi chấm xong...`
-  );
-
-  const syntheticEvent: IncomingMessage = {
-    sender_id: senderId,
-    channel_id: target.channelId,
-    clan_id: targetClanId,
-    username: senderUsername,
-    display_name: senderDisplayName,
-    message_id: target.messageId,
-    content: targetContent,
-    attachments: mediaAttachments,
-  };
-
-  for (const att of mediaAttachments) {
-    void processAttachment(client, syntheticEvent, att, targetChannelIds);
-  }
-}
-
 async function main() {
   console.log('[Bot] Starting Mezon-SAEL Video Grading Bot...');
   for (const [srcId, tgtIds] of config.channelRoutes.entries()) {
@@ -449,46 +285,15 @@ async function main() {
   client.onChannelMessage(async (rawEvent: unknown) => {
     const event = rawEvent as IncomingMessage;
     if (!event || event.sender_id === client.clientId) return;
-
-    // 1. Manual re-grade command (`!grade <link>` / `!cham <link>` or reply `!grade`)
-    const text = extractMessageText(event.content);
-    if (text.startsWith('!')) {
-      const parsed = parseGradeCommand({
-        text,
-        channelId: event.channel_id,
-        references: event.references,
-      });
-      if (parsed.matched) {
-        void handleGradeCommand(client, event, parsed.target, parsed.error);
-        return;
-      }
-    }
-
-    // 2. Persist incoming media attachments immediately (before Mezon's presign_finish update wipes them in mezon-sdk cache)
-    const mediaAttachments = (event.attachments || []).filter(isSupportedMediaAttachment);
-    const msgId = event.message_id || event.id;
-    if (mediaAttachments.length > 0 && event.channel_id && msgId) {
-      mediaStore.save({
-        messageId: msgId,
-        channelId: event.channel_id,
-        clanId: event.clan_id,
-        senderId: event.sender_id,
-        username: event.username,
-        displayName: event.display_name,
-        caption: text,
-        attachments: mediaAttachments,
-      });
-    }
-
-    // 3. Automatic grading for videos posted in configured source channels
     const targetChannelIds = event.channel_id ? config.channelRoutes.get(event.channel_id) : undefined;
     if (!targetChannelIds || targetChannelIds.length === 0) return;
 
+    const mediaAttachments = (event.attachments || []).filter(isSupportedMediaAttachment);
     if (mediaAttachments.length === 0) return;
 
-    const dedupeMsgId = msgId || String(Date.now());
+    const msgId = event.message_id || event.id || String(Date.now());
     for (const att of mediaAttachments) {
-      const dedupeKey = `${dedupeMsgId}:${att.url}`;
+      const dedupeKey = `${msgId}:${att.url}`;
       if (processedKeys.has(dedupeKey)) continue;
       processedKeys.add(dedupeKey);
       if (processedKeys.size > 500) {

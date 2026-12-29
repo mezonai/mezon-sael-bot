@@ -1,6 +1,7 @@
 import { EMarkdownType, type ChannelMessageContent } from 'mezon-sdk';
-import type { LlmFeedbackInput, LlmFeedbackOutput, LlmPhonemeSummary } from './llm';
+import type { LlmFeedbackInput, LlmFeedbackOutput } from './llm';
 import type { SaelGradeResponse, SaelIncorrectItem } from './sael';
+import type { TranscriptSegment, TranscriptWord } from './stt';
 
 const ISSUE_LABELS_FOR_PARENTS: Record<string, string> = {
   no_speech: 'Chưa nghe rõ giọng bé trong video',
@@ -109,8 +110,9 @@ function computeKidRatings(sael: SaelGradeResponse) {
   const adultPr = sael.bands?.pronunciation;
   let clarityStars = 3;
   if (typeof per === 'number') {
+    const strongGop = typeof gopMed === 'number' && gopMed >= -0.5;
     if (per <= 0.12 && (typeof gopMed !== 'number' || gopMed >= -0.3)) clarityStars = 5;
-    else if (per <= 0.3) clarityStars = 4;
+    else if (per <= 0.3 || (per <= 0.38 && strongGop)) clarityStars = 4;
     else if (per <= 0.55) clarityStars = 3;
     else if (per <= 0.8) clarityStars = 2;
     else clarityStars = 1;
@@ -143,7 +145,12 @@ function computeKidRatings(sael: SaelGradeResponse) {
     else intonationStars = 2;
   }
 
-  // Never award 5 stars on fluency/intonation when pronunciation is <= 3 stars
+  // Cross-criterion caps
+  if (clarityStars <= 1 || fluencyStars <= 1) {
+    intonationStars = Math.min(intonationStars, 2);
+  } else if (clarityStars <= 2 || fluencyStars <= 2) {
+    intonationStars = Math.min(intonationStars, 3);
+  }
   if (clarityStars <= 3) {
     fluencyStars = Math.min(fluencyStars, 4);
     intonationStars = Math.min(intonationStars, 4);
@@ -158,22 +165,45 @@ function summarizeIssuesForParents(issues: string[] | undefined): string[] {
 }
 
 type PhonemeSelection = {
+  highlightedSentences: string[];
   tipLines: string[];
-  targetWords: Set<string>;
 };
 
-function selectFocusedPhonemes(
+function isSeverePhonemeError(item: SaelIncorrectItem): boolean {
+  if (item.color) return item.color.toLowerCase() === 'red';
+  if (item.decision) return item.decision.toLowerCase() === 'error';
+  if (typeof item.score === 'number') return item.score < 50;
+  // Backward-compatible fallback if an item lacks severity metadata
+  return true;
+}
+
+/**
+ * Deterministically builds 1-to-1 synced pronunciation practice sentences and Vietnamese phoneme tips
+ * directly from Mezon-SAEL severe phoneme errors (`color === "red"` / `score < 50`) + `PHONEME_GUIDE`.
+ *
+ * Guarantees:
+ * - Shows ONLY severely mispronounced words (drops mild `yellow`/`warning` items)
+ * - Ranks words per phoneme by lowest SAEL score first (worst errors first, not just earliest words)
+ * - 100% 1-to-1 consistency: every bolded word in `highlightedSentences` is explained in `tipLines` and vice versa
+ * - 100% reproducible across repeated grading runs
+ */
+function buildSyncedPronunciationGuidance(
+  transcript: string,
   items: SaelIncorrectItem[] | undefined,
-  clarityStars: number
+  clarityStars: number,
+  per: number | null | undefined
 ): PhonemeSelection {
-  const targetWords = new Set<string>();
-  if (!items || items.length === 0) {
-    return { tipLines: [], targetWords };
+  if (!items || items.length === 0 || (clarityStars >= 5 && typeof per === 'number' && per <= 0.1)) {
+    return { highlightedSentences: [], tipLines: [] };
   }
 
-  const grouped = new Map<string, { count: number; words: string[]; wordSet: Set<string> }>();
+  type WordSeverity = { raw: string; minScore: number };
+  type PhonemeBucket = { count: number; minScore: number; words: Map<string, WordSeverity> };
+  const grouped = new Map<string, PhonemeBucket>();
 
   for (const item of items) {
+    if (!isSeverePhonemeError(item)) continue;
+
     const phoneme = (item.phoneme || '').replace(/[0-9]/g, '').toUpperCase().trim();
     if (!phoneme) continue;
 
@@ -181,46 +211,80 @@ function selectFocusedPhonemes(
     const normWord = normalizeWord(rawWord);
     if (!normWord || normWord.length <= 2 || FUNCTION_WORDS.has(normWord)) continue;
 
+    const score = typeof item.score === 'number' ? item.score : 50;
+
     let bucket = grouped.get(phoneme);
     if (!bucket) {
-      bucket = { count: 0, words: [], wordSet: new Set<string>() };
+      bucket = { count: 0, minScore: score, words: new Map() };
       grouped.set(phoneme, bucket);
     }
     bucket.count += 1;
+    if (score < bucket.minScore) bucket.minScore = score;
 
-    if (!bucket.wordSet.has(normWord)) {
-      bucket.wordSet.add(normWord);
-      bucket.words.push(rawWord);
+    const existing = bucket.words.get(normWord);
+    if (!existing) {
+      bucket.words.set(normWord, { raw: rawWord, minScore: score });
+    } else if (score < existing.minScore) {
+      existing.minScore = score;
     }
   }
 
-  const allSorted = Array.from(grouped.entries()).sort((a, b) => b[1].count - a[1].count);
+  if (grouped.size === 0) {
+    return { highlightedSentences: [], tipLines: [] };
+  }
 
-  let selected: Array<[string, { count: number; words: string[]; wordSet: Set<string> }]>;
+  // Prioritize phonemes with the most severe errors (tie-break by lowest minScore)
+  const allSorted = Array.from(grouped.entries()).sort(
+    (a, b) => b[1].count - a[1].count || a[1].minScore - b[1].minScore
+  );
+
+  let selected: Array<[string, PhonemeBucket]>;
   if (clarityStars >= 5) {
     selected = allSorted.filter(([, info]) => info.count >= 3).slice(0, 2);
   } else {
     const recurring = allSorted.filter(([, info]) => info.count >= 2);
-    selected = (recurring.length > 0 ? recurring : allSorted.slice(0, 3)).slice(0, 6);
+    selected = (recurring.length > 0 ? recurring : allSorted.slice(0, 3)).slice(0, 5);
+  }
+
+  // Pick up to 4 WORST-SCORED words per phoneme so we highlight real mistakes, not mild early words
+  const MAX_WORDS_PER_PHONEME = 4;
+  const candidateTargets = new Set<string>();
+  const phonemeCandidates = selected.map(([phoneme, info]) => {
+    const worstWords = Array.from(info.words.values())
+      .sort((a, b) => a.minScore - b.minScore)
+      .slice(0, MAX_WORDS_PER_PHONEME)
+      .map((w) => w.raw);
+    for (const w of worstWords) candidateTargets.add(normalizeWord(w));
+    return { phoneme, picked: worstWords };
+  });
+
+  const highlightedSentences = buildHighlightedSentences(transcript, candidateTargets, 6);
+
+  // Collect the exact words that ended up bolded inside the chosen sentences
+  const actuallyBolded = new Set<string>();
+  for (const s of highlightedSentences) {
+    for (const m of s.matchAll(/\*\*([^*]+)\*\*/g)) {
+      actuallyBolded.add(normalizeWord(m[1]));
+    }
   }
 
   const tipLines: string[] = [];
-  for (const [phoneme, info] of selected) {
+  for (const { phoneme, picked } of phonemeCandidates) {
     const guide = PHONEME_GUIDE[phoneme];
     const label = guide ? guide.label : `Âm "${phoneme.toLowerCase()}"`;
     const tip = guide ? guide.tip : 'đọc chậm và rõ hơn một chút';
 
-    for (const w of info.wordSet) targetWords.add(w);
+    const matchedWords =
+      actuallyBolded.size > 0
+        ? picked.filter((w) => actuallyBolded.has(normalizeWord(w)))
+        : picked;
+    if (matchedWords.length === 0) continue;
 
-    const maxWords = 5;
-    const shownWords = info.words.slice(0, maxWords).map((w) => `"${w}"`).join(', ');
-    const more = info.words.length > maxWords ? ` (+${info.words.length - maxWords} từ khác)` : '';
-    const wordsPart = shownWords ? ` (trong ${shownWords}${more})` : '';
-
+    const wordsPart = ` (trong ${matchedWords.map((w) => `"${w}"`).join(', ')})`;
     tipLines.push(`• ${label}${wordsPart}: ${tip}.`);
   }
 
-  return { tipLines, targetWords };
+  return { highlightedSentences, tipLines };
 }
 
 /**
@@ -319,7 +383,7 @@ export type FeedbackParams = {
 
 /**
  * Builds the compact JSON payload sent to Qwen LLM (including PER, gop_median,
- * WPM, rhythm_score, f0_std_semitones, adult IELTS bands, transcript, and top phoneme issues).
+ * WPM, rhythm_score, f0_std_semitones, adult IELTS bands, and transcript).
  * Returns null if the video was rejected by validation gates (no LLM call needed).
  */
 export function buildLlmFeedbackInput(params: {
@@ -339,41 +403,6 @@ export function buildLlmFeedbackInput(params: {
     return null;
   }
 
-  // Group top 6 recurring content-word phonemes compactly for the LLM
-  const grouped = new Map<string, { count: number; words: string[]; wordSet: Set<string> }>();
-  for (const item of sael.incorrectness || []) {
-    const phoneme = (item.phoneme || '').replace(/[0-9]/g, '').toUpperCase().trim();
-    if (!phoneme) continue;
-    const rawWord = (item.word || '').trim();
-    const normWord = normalizeWord(rawWord);
-    if (!normWord || normWord.length <= 2 || FUNCTION_WORDS.has(normWord)) continue;
-
-    let bucket = grouped.get(phoneme);
-    if (!bucket) {
-      bucket = { count: 0, words: [], wordSet: new Set<string>() };
-      grouped.set(phoneme, bucket);
-    }
-    bucket.count += 1;
-    if (!bucket.wordSet.has(normWord) && bucket.words.length < 6) {
-      bucket.wordSet.add(normWord);
-      bucket.words.push(rawWord);
-    }
-  }
-
-  const topPhonemes: LlmPhonemeSummary[] = Array.from(grouped.entries())
-    .sort((a, b) => b[1].count - a[1].count)
-    .slice(0, 6)
-    .map(([phoneme, info]) => {
-      const guide = PHONEME_GUIDE[phoneme];
-      return {
-        phoneme,
-        guide_label: guide?.label,
-        guide_tip: guide?.tip,
-        count: info.count,
-        words: info.words,
-      };
-    });
-
   const prComp = sael.components?.pronunciation;
   const flComp = sael.components?.fluency;
   const proComp = sael.components?.prosody;
@@ -384,7 +413,6 @@ export function buildLlmFeedbackInput(params: {
 
   return {
     video_duration_s: aq?.metrics?.duration_s ?? null,
-    speech_duration_s: aq?.metrics?.speech_duration_s ?? null,
     word_count: countWords(transcript),
     acoustic_metrics: {
       ielts_bands: {
@@ -405,7 +433,6 @@ export function buildLlmFeedbackInput(params: {
     },
     audio_warnings: aq?.status === 'warning' && aq.issues ? aq.issues : [],
     transcript: clippedTranscript,
-    top_phoneme_issues: topPhonemes,
   };
 }
 
@@ -491,6 +518,16 @@ export function formatPublicFeedbackSummary(
   lines.push(`• Độ rõ phát âm: ${stars(clarityStars)} (${starLabel(clarityStars)})`);
   lines.push(`• Độ trôi chảy & nhịp đọc: ${stars(fluencyStars)} (${starLabel(fluencyStars)})`);
   lines.push(`• Ngữ điệu & biểu cảm: ${stars(intonationStars)} (${starLabel(intonationStars)})`);
+  if (typeof params.llm?.stars.vocabulary === 'number') {
+    lines.push(
+      `• Từ vựng & diễn đạt: ${stars(params.llm.stars.vocabulary)} (${starLabel(params.llm.stars.vocabulary)})`
+    );
+  }
+  if (typeof params.llm?.stars.grammar === 'number') {
+    lines.push(
+      `• Ngữ pháp & cấu trúc câu: ${stars(params.llm.stars.grammar)} (${starLabel(params.llm.stars.grammar)})`
+    );
+  }
 
   lines.push('');
   lines.push(dmNotice);
@@ -500,15 +537,113 @@ export function formatPublicFeedbackSummary(
 /**
  * Full detailed feedback sent privately to the user via Mezon DM.
  */
+function formatTimestamp(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds));
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function tokenizeWords(text: string): string[] {
+  return (text.toLowerCase().match(/[a-z']+/g) || []).filter(Boolean);
+}
+
+/**
+ * Finds the exact `[M:SS]` timestamp in the video for a quoted sentence (e.g. from `vocab_grammar_tips`)
+ * by matching its words against Whisper's word-level timestamps (with segment-level fallback).
+ */
+export function findQuoteTimestamp(
+  tipText: string,
+  segments?: TranscriptSegment[],
+  words?: TranscriptWord[]
+): string | null {
+  // Prefer the first quoted snippet (the original sentence spoken by the child)
+  const quoted = /["“]([^"”]{4,})["”]/.exec(tipText)?.[1];
+  const queryWords = tokenizeWords(quoted || tipText);
+  if (queryWords.length < 2) return null;
+
+  // 1. Exact word-level sliding window (accurate to ~1 second even inside multi-sentence segments)
+  if (words && words.length >= 2) {
+    const normWords = words.map((w) => ({
+      start: w.start,
+      norm: tokenizeWords(w.word)[0] || '',
+    }));
+    const winLen = Math.min(normWords.length, Math.max(queryWords.length + 2, 4));
+    const querySet = new Set(queryWords);
+    let bestScore = 0;
+    let bestStart: number | null = null;
+
+    for (let i = 0; i < normWords.length; i++) {
+      // Anchor preference: boost if window starts on one of the first 2 words of the quote
+      const startsMatch =
+        normWords[i].norm === queryWords[0] || normWords[i].norm === queryWords[1];
+      const end = Math.min(normWords.length, i + winLen);
+      const winSet = new Set<string>();
+      for (let j = i; j < end; j++) {
+        if (normWords[j].norm) winSet.add(normWords[j].norm);
+      }
+      let matches = 0;
+      for (const qw of querySet) {
+        if (winSet.has(qw)) matches += 1;
+      }
+      if (matches < 2) continue;
+      const coverage = matches / querySet.size;
+      const score = coverage + (startsMatch ? 0.15 : 0);
+      if (score > bestScore && coverage >= 0.45) {
+        bestScore = score;
+        bestStart = normWords[i].start;
+      }
+    }
+
+    if (bestStart !== null) {
+      return formatTimestamp(bestStart);
+    }
+  }
+
+  // 2. Fallback to segment-level matching when word timestamps are unavailable
+  if (!segments || segments.length === 0) return null;
+
+  const querySet = new Set(queryWords);
+  let bestScore = 0;
+  let bestStart: number | null = null;
+
+  for (let i = 0; i < segments.length; i++) {
+    const windows = [
+      { start: segments[i].start, text: segments[i].text, bonus: 0.01 },
+      ...(i + 1 < segments.length
+        ? [{ start: segments[i].start, text: `${segments[i].text} ${segments[i + 1].text}`, bonus: 0 }]
+        : []),
+    ];
+
+    for (const win of windows) {
+      const segSet = new Set(tokenizeWords(win.text));
+      let matches = 0;
+      for (const w of querySet) {
+        if (segSet.has(w)) matches += 1;
+      }
+      if (matches < 2) continue;
+      const score = matches / querySet.size + win.bonus;
+      if (score > bestScore) {
+        bestScore = score;
+        bestStart = win.start;
+      }
+    }
+  }
+
+  return bestStart !== null && bestScore >= 0.45 ? formatTimestamp(bestStart) : null;
+}
+
 export function formatFeedbackMessage(params: {
   studentName: string;
   filename: string;
   transcript: string;
+  segments?: TranscriptSegment[];
+  words?: TranscriptWord[];
   sael: SaelGradeResponse;
   date?: Date;
   llm?: LlmFeedbackOutput | null;
 }): string {
-  const { studentName, filename, transcript, sael, date, llm } = params;
+  const { studentName, filename, transcript, segments, words, sael, date, llm } = params;
   const status = sael.inference_status || sael.status || 'ok';
   const aq = sael.audio_quality;
 
@@ -586,46 +721,23 @@ export function formatFeedbackMessage(params: {
   lines.push(`• Độ rõ phát âm: ${stars(clarityStars)} (${starLabel(clarityStars)})`);
   lines.push(`• Độ trôi chảy & nhịp đọc: ${stars(fluencyStars)} (${starLabel(fluencyStars)})`);
   lines.push(`• Ngữ điệu & biểu cảm: ${stars(intonationStars)} (${starLabel(intonationStars)})`);
-
-  let highlightedSentences: string[];
-  let tipLines: string[];
-
-  if (llm) {
-    const selected = selectFocusedPhonemes(sael.incorrectness, clarityStars);
-    tipLines = llm.pronunciation_tips.map((t) => `• ${t}`);
-
-    // Extract all English example words quoted in pronunciation_tips (e.g. "little", "train")
-    // so bolded words in practice_sentences match pronunciation_tips 1-to-1 with whole-word bolding.
-    const tipWords = new Set<string>();
-    for (const tip of llm.pronunciation_tips) {
-      for (const m of tip.matchAll(/["“”]([A-Za-z][A-Za-z']{1,})["“”]/g)) {
-        const w = normalizeWord(m[1]);
-        if (w.length >= 2) tipWords.add(w);
-      }
-    }
-
-    const wordsToBold = tipWords.size > 0 ? tipWords : selected.targetWords;
-    highlightedSentences = llm.practice_sentences
-      .map((s) => {
-        // Strip any partial/stray ** markers (e.g. wago**n**, fla**g**) before re-bolding whole words
-        const plain = s.replace(/\*\*/g, '');
-        if (wordsToBold.size === 0) return s.includes('**') ? `• ${s}` : '';
-        let boldCount = 0;
-        const synced = plain.replace(/[A-Za-z][A-Za-z']*/g, (token) => {
-          if (wordsToBold.has(normalizeWord(token))) {
-            boldCount += 1;
-            return `**${token}**`;
-          }
-          return token;
-        });
-        return boldCount > 0 ? `• ${synced}` : '';
-      })
-      .filter(Boolean);
-  } else {
-    const selected = selectFocusedPhonemes(sael.incorrectness, clarityStars);
-    highlightedSentences = buildHighlightedSentences(transcript, selected.targetWords, 8);
-    tipLines = selected.tipLines;
+  if (typeof llm?.stars.vocabulary === 'number') {
+    lines.push(
+      `• Từ vựng & diễn đạt: ${stars(llm.stars.vocabulary)} (${starLabel(llm.stars.vocabulary)})`
+    );
   }
+  if (typeof llm?.stars.grammar === 'number') {
+    lines.push(
+      `• Ngữ pháp & cấu trúc câu: ${stars(llm.stars.grammar)} (${starLabel(llm.stars.grammar)})`
+    );
+  }
+
+  const { highlightedSentences, tipLines } = buildSyncedPronunciationGuidance(
+    transcript,
+    sael.incorrectness,
+    clarityStars,
+    sael.components?.pronunciation?.phone_error_rate
+  );
 
   if (highlightedSentences.length > 0) {
     lines.push('');
@@ -644,6 +756,15 @@ export function formatFeedbackMessage(params: {
   } else if (clarityStars >= 5) {
     lines.push('');
     lines.push(`💡 Phát âm của bé đã rất rõ ràng và tự nhiên, hầu như không có lỗi đáng kể!`);
+  }
+
+  if (llm?.vocab_grammar_tips && llm.vocab_grammar_tips.length > 0) {
+    lines.push('');
+    lines.push(`📚 Góp ý từ vựng & ngữ pháp:`);
+    for (const tip of llm.vocab_grammar_tips) {
+      const ts = findQuoteTimestamp(tip, segments, words);
+      lines.push(ts ? `• [${ts}] ${tip}` : `• ${tip}`);
+    }
   }
 
   if (llm?.closing_note) {

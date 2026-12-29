@@ -1,9 +1,24 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
 import { config } from './config';
 
+export type TranscriptSegment = {
+  start: number;
+  end: number;
+  text: string;
+};
+
+export type TranscriptWord = {
+  start: number;
+  word: string;
+};
+
 export type TranscriptResult = {
   text: string;
+  segments?: TranscriptSegment[];
+  words?: TranscriptWord[];
   elapsed_ms: number;
   model: string;
   provider: 'api' | 'local';
@@ -55,6 +70,57 @@ async function transcribeWithRemoteApi(wavBytes: Buffer): Promise<TranscriptResu
   };
 }
 
+function buildWhisperWorkerEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PYTHONUNBUFFERED: '1',
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONUTF8: '1',
+    WHISPER_MODEL: config.whisperModel,
+    WHISPER_DEVICE: config.whisperDevice,
+    WHISPER_CPU_THREADS: config.whisperCpuThreads,
+    WHISPER_COMPUTE_TYPE: config.whisperComputeType,
+  };
+
+  // When WHISPER_DEVICE=cuda, auto-expose pip-installed nvidia-cublas-cu12 / nvidia-cudnn-cu12 libs
+  // inside the Python venv so CTranslate2 finds libcublas/libcudnn without manual LD_LIBRARY_PATH setup.
+  if (config.whisperDevice === 'cuda') {
+    const venvRoot = path.resolve(path.dirname(config.pythonBin), '..');
+    const siteRoots =
+      process.platform === 'win32'
+        ? [path.join(venvRoot, 'Lib', 'site-packages', 'nvidia')]
+        : (() => {
+            const libDir = path.join(venvRoot, 'lib');
+            if (!fs.existsSync(libDir)) return [];
+            return fs
+              .readdirSync(libDir)
+              .filter((d) => d.startsWith('python'))
+              .map((d) => path.join(libDir, d, 'site-packages', 'nvidia'));
+          })();
+
+    const libDirs: string[] = [];
+    for (const nvidiaDir of siteRoots) {
+      if (!fs.existsSync(nvidiaDir)) continue;
+      for (const pkg of fs.readdirSync(nvidiaDir)) {
+        const sub = path.join(nvidiaDir, pkg, process.platform === 'win32' ? 'bin' : 'lib');
+        if (fs.existsSync(sub)) libDirs.push(sub);
+      }
+    }
+
+    if (libDirs.length > 0) {
+      if (process.platform === 'win32') {
+        env.PATH = `${libDirs.join(path.delimiter)}${path.delimiter}${env.PATH || ''}`;
+      } else {
+        env.LD_LIBRARY_PATH = env.LD_LIBRARY_PATH
+          ? `${libDirs.join(path.delimiter)}${path.delimiter}${env.LD_LIBRARY_PATH}`
+          : libDirs.join(path.delimiter);
+      }
+    }
+  }
+
+  return env;
+}
+
 /**
  * Unified Whisper STT client:
  * - Uses fast remote Whisper API (e.g. Groq free `whisper-large-v3-turbo` or self-hosted server) when configured.
@@ -76,13 +142,7 @@ export class WhisperSttClient {
 
     this.readyPromise = new Promise<void>((resolveReady, rejectReady) => {
       const child = spawn(config.pythonBin, [config.transcribeScript], {
-        env: {
-          ...process.env,
-          PYTHONUNBUFFERED: '1',
-          WHISPER_MODEL: config.whisperModel,
-          WHISPER_CPU_THREADS: config.whisperCpuThreads,
-          WHISPER_COMPUTE_TYPE: config.whisperComputeType,
-        },
+        env: buildWhisperWorkerEnv(),
         stdio: ['pipe', 'pipe', 'pipe'],
       });
 
@@ -121,8 +181,30 @@ export class WhisperSttClient {
           if (typeof parsed.error === 'string') {
             req.reject(new Error(`Whisper error: ${parsed.error}`));
           } else {
+            const rawSegs = Array.isArray(parsed.segments) ? parsed.segments : undefined;
+            const segments = rawSegs
+              ?.filter(
+                (s): s is TranscriptSegment =>
+                  Boolean(s) &&
+                  typeof (s as TranscriptSegment).start === 'number' &&
+                  typeof (s as TranscriptSegment).text === 'string'
+              )
+              .map((s) => ({
+                start: s.start,
+                end: typeof s.end === 'number' ? s.end : s.start,
+                text: s.text,
+              }));
+            const rawWords = Array.isArray(parsed.words) ? parsed.words : undefined;
+            const words = rawWords
+              ?.filter(
+                (w): w is [number, string] =>
+                  Array.isArray(w) && typeof w[0] === 'number' && typeof w[1] === 'string'
+              )
+              .map(([start, word]) => ({ start, word }));
             req.resolve({
               text: String(parsed.text || ''),
+              segments,
+              words,
               elapsed_ms: Number(parsed.elapsed_ms || 0),
               model: String(parsed.model || config.whisperModel),
               provider: 'local',

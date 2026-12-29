@@ -42,17 +42,42 @@ COMPUTE_TYPE = os.environ.get("WHISPER_COMPUTE_TYPE", "int8" if DEVICE == "cpu" 
 CPU_THREADS = int(os.environ.get("WHISPER_CPU_THREADS", "4"))
 
 
-def load_model() -> WhisperModel:
+ACTIVE_DEVICE = DEVICE
+
+
+def load_model(force_cpu: bool = False) -> WhisperModel:
+    global ACTIVE_DEVICE
     t0 = time.perf_counter()
-    model = WhisperModel(
-        MODEL_NAME,
-        device=DEVICE,
-        compute_type=COMPUTE_TYPE,
-        cpu_threads=CPU_THREADS,
-    )
+    device = "cpu" if force_cpu else DEVICE
+    compute_type = "int8" if force_cpu else COMPUTE_TYPE
+    try:
+        model = WhisperModel(
+            MODEL_NAME,
+            device=device,
+            compute_type=compute_type,
+            cpu_threads=CPU_THREADS,
+        )
+    except Exception as exc:
+        if device != "cpu":
+            print(
+                f"[whisper-worker] Failed to load '{MODEL_NAME}' on {device}/{compute_type} ({exc}); falling back to cpu/int8",
+                file=sys.stderr,
+                flush=True,
+            )
+            device = "cpu"
+            compute_type = "int8"
+            model = WhisperModel(
+                MODEL_NAME,
+                device=device,
+                compute_type=compute_type,
+                cpu_threads=CPU_THREADS,
+            )
+        else:
+            raise
+    ACTIVE_DEVICE = device
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
     print(
-        f"[whisper-worker] Loaded faster-whisper '{MODEL_NAME}' ({DEVICE}/{COMPUTE_TYPE}, threads={CPU_THREADS}) in {elapsed_ms} ms",
+        f"[whisper-worker] Loaded faster-whisper '{MODEL_NAME}' ({device}/{compute_type}, threads={CPU_THREADS}) in {elapsed_ms} ms",
         file=sys.stderr,
         flush=True,
     )
@@ -105,22 +130,50 @@ def transcribe_wav(model: WhisperModel, wav_path: str) -> dict:
             "speech_pad_ms": 400,
         },
         "condition_on_previous_text": False,
+        "word_timestamps": True,
     }
     if not MODEL_NAME.endswith(".en"):
         kwargs["language"] = "en"
 
     segments, _info = model.transcribe(audio_input, **kwargs)
-    raw_text = " ".join(seg.text.strip() for seg in segments if seg.text and seg.text.strip())
+    seg_list = []
+    word_list = []
+    for seg in segments:
+        seg_text = (seg.text or "").strip()
+        if seg_text:
+            seg_list.append(
+                {
+                    "start": round(float(seg.start), 1),
+                    "end": round(float(seg.end), 1),
+                    "text": seg_text,
+                }
+            )
+        for w in getattr(seg, "words", None) or []:
+            wt = (w.word or "").strip()
+            if wt:
+                word_list.append([round(float(w.start), 1), wt])
+    raw_text = " ".join(s["text"] for s in seg_list)
     text = _dedupe_loops(raw_text)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
-    return {"text": text, "elapsed_ms": elapsed_ms, "model": f"faster-whisper/{MODEL_NAME}"}
+    return {
+        "text": text,
+        "segments": seg_list,
+        "words": word_list,
+        "elapsed_ms": elapsed_ms,
+        "model": f"faster-whisper/{MODEL_NAME}",
+    }
 
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
     if len(sys.argv) > 1:
         model = load_model()
         out = transcribe_wav(model, sys.argv[1])
-        print(json.dumps(out, ensure_ascii=False), flush=True)
+        print(json.dumps(out), flush=True)
         return
 
     model = load_model()
@@ -133,8 +186,22 @@ def main() -> None:
         try:
             req = json.loads(line)
             wav_path = req["wav_path"]
-            out = transcribe_wav(model, wav_path)
-            print(json.dumps(out, ensure_ascii=False), flush=True)
+            try:
+                out = transcribe_wav(model, wav_path)
+            except Exception as exc:
+                err_lower = str(exc).lower()
+                # CTranslate2 lazy-loads cublas/cudnn on first transcribe(); auto-fallback to CPU if missing
+                if ACTIVE_DEVICE != "cpu" and any(k in err_lower for k in ("cublas", "cudnn", "cuda")):
+                    print(
+                        f"[whisper-worker] CUDA runtime error ({exc}); reloading '{MODEL_NAME}' on cpu/int8...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    model = load_model(force_cpu=True)
+                    out = transcribe_wav(model, wav_path)
+                else:
+                    raise
+            print(json.dumps(out), flush=True)
         except Exception as exc:
             print(json.dumps({"error": str(exc)}), flush=True)
 

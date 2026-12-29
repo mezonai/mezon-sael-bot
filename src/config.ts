@@ -108,6 +108,21 @@ function parseIdSet(raw: string | undefined): Set<string> {
 
 const channelRoutes = parseChannelRoutes();
 const gradeCommandUserIds = parseIdSet(process.env.GRADE_COMMAND_USER_IDS);
+const whisperDevice = (process.env.WHISPER_DEVICE || 'cpu').trim() || 'cpu';
+const whisperComputeType =
+  process.env.WHISPER_COMPUTE_TYPE?.trim() || (whisperDevice === 'cuda' ? 'int8_float16' : 'int8');
+const clanIds = parseIdSet(process.env.CLAN_IDS);
+if (process.env.SOURCE_CLAN_ID?.trim()) clanIds.add(process.env.SOURCE_CLAN_ID.trim());
+if (process.env.TARGET_CLAN_ID?.trim()) clanIds.add(process.env.TARGET_CLAN_ID.trim());
+const lexicalGrammarRaw = (process.env.LEXICAL_GRAMMAR_CHANNELS || '').trim();
+const lexicalGrammarAll = lexicalGrammarRaw === '*' || lexicalGrammarRaw.toLowerCase() === 'all';
+const lexicalGrammarDisabled =
+  !lexicalGrammarRaw ||
+  lexicalGrammarRaw.toLowerCase() === 'off' ||
+  lexicalGrammarRaw.toLowerCase() === 'false' ||
+  lexicalGrammarRaw.toLowerCase() === 'none';
+const lexicalGrammarChannelIds =
+  lexicalGrammarAll || lexicalGrammarDisabled ? new Set<string>() : parseIdSet(lexicalGrammarRaw);
 const whisperApiKey = (process.env.WHISPER_API_KEY || process.env.GROQ_API_KEY || '').trim();
 const whisperApiUrl = resolveWhisperApiUrl(process.env.WHISPER_API_URL || '', whisperApiKey);
 
@@ -120,8 +135,18 @@ export const config = {
 
   /** Map of sourceChannelId -> targetChannelIds[] */
   channelRoutes,
+  /** Optional explicit clan IDs to force-init & join on startup (workaround if Mezon ListClanDescs omits newly added clans) */
+  clanIds,
   /** Optional allowlist of user IDs allowed to run `!grade` / `!cham` (empty = anyone) */
   gradeCommandUserIds,
+  /** Channels enabled for 5-criteria scoring (+ Vocabulary & Grammar via Qwen). Empty/off = 3 acoustic criteria only; `*` = all channels. */
+  lexicalGrammarAll,
+  lexicalGrammarChannelIds,
+  isLexicalGrammarEnabledForChannel(channelId?: string): boolean {
+    if (lexicalGrammarAll) return true;
+    if (!channelId) return false;
+    return lexicalGrammarChannelIds.has(channelId);
+  },
   sourceClanId: process.env.SOURCE_CLAN_ID?.trim() || '',
   targetClanId: process.env.TARGET_CLAN_ID?.trim() || '',
 
@@ -139,14 +164,15 @@ export const config = {
   whisperApiModel:
     process.env.WHISPER_API_MODEL?.trim() || (whisperApiUrl ? defaultWhisperApiModel(whisperApiUrl) : ''),
 
-  // Local Python faster-whisper (CTranslate2 int8) fallback/primary
+  // Local Python faster-whisper (CTranslate2) fallback/primary
   whisperModel: process.env.WHISPER_MODEL || 'small.en',
+  whisperDevice,
   whisperCpuThreads: process.env.WHISPER_CPU_THREADS || '4',
-  whisperComputeType: process.env.WHISPER_COMPUTE_TYPE || 'int8',
+  whisperComputeType,
   pythonBin: detectPythonBin(),
   transcribeScript: path.resolve(__dirname, '..', 'transcribe.py'),
 
-  maxVideoBytes: Number(process.env.MAX_VIDEO_MB || 300) * 1024 * 1024,
+  maxVideoBytes: Number(process.env.MAX_VIDEO_MB || 500) * 1024 * 1024,
   downloadTimeoutMs: 60_000,
   cdnMaxWaitMs: Math.max(0, Number(process.env.CDN_MAX_WAIT_SEC) || 300) * 1000,
   hlsStallTimeoutMs: Math.max(10, Number(process.env.HLS_STALL_TIMEOUT_SEC) || 100) * 1000,

@@ -135,6 +135,71 @@ async function sendDetailedDm(
   }
 }
 
+function formatUserGradingError(
+  err: unknown,
+  filename: string,
+  mentionHandle: string,
+  maxVideoMb: number
+): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+  const prefix = `⚠️ @${mentionHandle} ơi, bot chưa chấm được video **${filename}**`;
+
+  if (
+    lower.includes('exceeds size limit') ||
+    lower.includes('attachment too large') ||
+    lower.includes('attachment exceeds limit')
+  ) {
+    return `${prefix} vì dung lượng vượt quá giới hạn tối đa **${maxVideoMb} MB**. Bạn thử nén nhẹ hoặc quay ngắn hơn một chút rồi gửi lại nhé!`;
+  }
+
+  if (
+    lower.includes('hls stream not available') ||
+    lower.includes('cdn download failed') ||
+    lower.includes('downloaded attachment is empty')
+  ) {
+    return `${prefix} do chưa tải được file từ Mezon (có thể quá trình tải lên bị gián đoạn hoặc chưa hoàn tất). Nếu trên Mezon vẫn xem được video này, bạn hãy **Reply \`!grade\`** vào video để bot chấm lại, hoặc gửi lại video nhé!`;
+  }
+
+  if (lower.includes('ffmpeg') || lower.includes('audio') || lower.includes('invalid data found')) {
+    return `${prefix} vì không tách được âm thanh từ file (video có thể bị lỗi hoặc không có tiếng). Bạn kiểm tra lại rồi gửi lại video nhé!`;
+  }
+
+  if (lower.includes('whisper') || lower.includes('stt')) {
+    return `${prefix} do hệ thống nhận diện giọng nói đang bận hoặc quá thời gian xử lý. Bạn hãy **Reply \`!grade\`** vào video để thử chấm lại sau ít phút nhé!`;
+  }
+
+  if (lower.includes('sael') || lower.includes('timeout') || lower.includes('aborted')) {
+    return `${prefix} do hệ thống chấm điểm đang tạm thời quá tải hoặc phản hồi chậm. Bạn hãy **Reply \`!grade\`** vào video để thử chấm lại sau ít phút nhé!`;
+  }
+
+  return `${prefix} do có sự cố kỹ thuật tạm thời. Bạn hãy **Reply \`!grade\`** vào video để thử lại hoặc gửi lại video nhé!`;
+}
+
+async function notifyGradingFailure(
+  client: MezonClient,
+  event: IncomingMessage,
+  targetChannelIds: string[],
+  filename: string,
+  err: unknown
+): Promise<void> {
+  const mentionHandle = event.username || event.display_name || event.sender_id || 'bạn';
+  const maxVideoMb = Math.round(config.maxVideoBytes / (1024 * 1024));
+  const notice = formatUserGradingError(err, filename, mentionHandle, maxVideoMb);
+  const content = toMezonMessageContent(notice);
+  const mentions = buildUserMentions(content.t || '', event.sender_id, mentionHandle);
+
+  for (const targetChannelId of targetChannelIds) {
+    try {
+      const targetChannel = await resolveChannelById(client, targetChannelId);
+      if (!targetChannel) continue;
+      await targetChannel.send(content, mentions);
+    } catch (sendErr) {
+      console.error(`[Bot] Failed to send grading error notice to channel ${targetChannelId}:`, sendErr);
+    }
+  }
+}
+
 async function gradeResolvedAttachment(
   client: MezonClient,
   event: IncomingMessage,
@@ -174,7 +239,10 @@ async function gradeResolvedAttachment(
       transcript: referenceText,
       sael,
     });
-    const llm = llmInput ? await generateLlmFeedback(llmInput) : null;
+    const includeLexicalGrammar = config.isLexicalGrammarEnabledForChannel(event.channel_id);
+    const llm = llmInput
+      ? await generateLlmFeedback(llmInput, { includeLexicalGrammar })
+      : null;
 
     // 5. Send full detailed feedback privately via DM to the sender
     const gradedAt = new Date();
@@ -182,6 +250,8 @@ async function gradeResolvedAttachment(
       studentName,
       filename,
       transcript: referenceText,
+      segments: stt.segments,
+      words: stt.words,
       sael,
       date: gradedAt,
       llm,
@@ -215,6 +285,7 @@ async function gradeResolvedAttachment(
     }
   } catch (err) {
     console.error(`[Bot] Failed to grade "${filename}" from ${studentName}:`, err);
+    await notifyGradingFailure(client, event, targetChannelIds, filename, err);
   } finally {
     if (cleanup) await cleanup();
   }
@@ -235,6 +306,11 @@ async function processAttachment(
   console.log(`[Bot] Attachment metadata:`, JSON.stringify(att));
 
   try {
+    // 0. Fast-fail before downloading if Mezon metadata already reports size > maxVideoBytes
+    if (typeof att.size === 'number' && att.size > config.maxVideoBytes) {
+      throw new Error(`Attachment too large (${(att.size / 1024 / 1024).toFixed(1)} MB)`);
+    }
+
     // 1. Resolve & progressively stream video (fMP4 HLS segments) or audio concurrently
     //    so waiting/streaming during upload does not block other students' grading jobs.
     const mediaSource = await resolveAttachmentMedia(
@@ -262,6 +338,7 @@ async function processAttachment(
     await job;
   } catch (err) {
     console.error(`[Bot] Failed to grade "${filename}" from ${studentName}:`, err);
+    await notifyGradingFailure(client, event, targetChannelIds, filename, err);
   }
 }
 
@@ -303,11 +380,15 @@ async function handleGradeCommand(
     config.gradeCommandUserIds.size > 0 &&
     (!event.sender_id || !config.gradeCommandUserIds.has(event.sender_id))
   ) {
+    console.warn(`[Bot] !grade denied for unauthorized user ${event.username || event.sender_id}`);
     await replyToCommand(client, event, '⛔ Bạn không có quyền sử dụng lệnh chấm lại video.');
     return;
   }
 
   if (!target) {
+    if (parseError) {
+      console.warn(`[Bot] !grade invalid arguments from ${event.username || event.sender_id}: ${parseError}`);
+    }
     await replyToCommand(client, event, parseError || GRADE_COMMAND_USAGE);
     return;
   }
@@ -317,6 +398,8 @@ async function handleGradeCommand(
   );
 
   let mediaAttachments: MezonAttachment[] = [];
+  let rawAttachmentCount = 0;
+  let lookupSource: 'mediaStore' | 'sdkCache' = 'sdkCache';
   let senderId: string | undefined;
   let senderUsername = '';
   let senderDisplayName = '';
@@ -326,6 +409,8 @@ async function handleGradeCommand(
   // 1. Check our dedicated mediaStore first (immune to Mezon's presign_finish update wiping attachments)
   const stored = mediaStore.get(target.channelId, target.messageId);
   if (stored) {
+    lookupSource = 'mediaStore';
+    rawAttachmentCount = stored.attachments.length;
     mediaAttachments = stored.attachments.filter(isSupportedMediaAttachment);
     senderId = stored.senderId;
     senderUsername = stored.username || '';
@@ -366,9 +451,9 @@ async function handleGradeCommand(
       return;
     }
 
-    mediaAttachments = ((targetMsg.attachments || []) as MezonAttachment[]).filter(
-      isSupportedMediaAttachment
-    );
+    const rawAttachments = (targetMsg.attachments || []) as MezonAttachment[];
+    rawAttachmentCount = rawAttachments.length;
+    mediaAttachments = rawAttachments.filter(isSupportedMediaAttachment);
     senderId = targetMsg.sender_id;
     senderUsername = targetMsg.username || '';
     targetClanId = targetMsg.clan_id || targetClanId;
@@ -376,6 +461,9 @@ async function handleGradeCommand(
   }
 
   if (mediaAttachments.length === 0) {
+    console.warn(
+      `[Bot] !grade skipped: message ${target.messageId} in channel ${target.channelId} has no supported media attachments (source=${lookupSource}, rawAttachments=${rawAttachmentCount})`
+    );
     await replyToCommand(client, event, '⚠️ Tin nhắn này không có file video hoặc audio hợp lệ để chấm.');
     return;
   }
@@ -429,13 +517,24 @@ async function main() {
   console.log(`[Bot] SAEL API: ${config.saelApiUrl}`);
   if (config.llmApiUrl) {
     console.log(`[Bot] Feedback LLM: ${config.llmModel} @ ${config.llmApiUrl}`);
+    if (config.lexicalGrammarAll) {
+      console.log('[Bot] Lexical & Grammar scoring (5 criteria): enabled for ALL channels');
+    } else if (config.lexicalGrammarChannelIds.size > 0) {
+      console.log(
+        `[Bot] Lexical & Grammar scoring (5 criteria): enabled for [${Array.from(config.lexicalGrammarChannelIds).join(', ')}]`
+      );
+    } else {
+      console.log('[Bot] Lexical & Grammar scoring: disabled (3 acoustic criteria only)');
+    }
   } else {
     console.log(`[Bot] Feedback LLM: disabled (using built-in template)`);
   }
   if (config.whisperApiUrl) {
     console.log(`[Bot] Whisper STT: remote API (${config.whisperApiModel} @ ${config.whisperApiUrl})`);
   } else {
-    console.log(`[Bot] Whisper STT: local (${config.whisperModel} via ${config.pythonBin})`);
+    console.log(
+      `[Bot] Whisper STT: local (${config.whisperModel}, ${config.whisperDevice}/${config.whisperComputeType} via ${config.pythonBin})`
+    );
   }
 
   const client = new MezonClient({
@@ -503,6 +602,88 @@ async function main() {
 
   await client.login();
   console.log(`[Bot] Logged in to Mezon as botId=${client.clientId}`);
+
+  // Diagnostic + self-heal: verify every configured clan & source channel is initialized and joined
+  // (works around Mezon ListClanDescs occasionally omitting newly added clans after a restart).
+  const loadedClans = Array.from(client.clans.values())
+    .map((c) => c.id)
+    .filter((id) => id && id !== '0');
+  console.log(`[Bot] Loaded clans (${loadedClans.length}): [${loadedClans.join(', ')}]`);
+
+  const internalClient = client as unknown as {
+    ensureValidSession?: () => Promise<{ token?: string }>;
+    socketManager?: {
+      ensureClanObjects?: (clans: Array<{ clan_id: string; clan_name: string }>, token: string) => void;
+      initClanChannelsAndJoin?: (clan: { clan_id: string; clan_name?: string }) => Promise<boolean>;
+      getSocket?: () => {
+        joinClanChat?: (clanId: string) => Promise<unknown>;
+        joinChat?: (
+          clanId: string,
+          channelId: string,
+          channelType: number,
+          isPublic: boolean
+        ) => Promise<unknown>;
+      };
+    };
+  };
+  const socketMgr = internalClient.socketManager;
+  const rawSocket = socketMgr?.getSocket?.();
+  const joinedClans = new Set<string>(loadedClans);
+
+  // Force-init any explicit CLAN_IDS that Mezon's ListClanDescs omitted
+  const missingClanIds = Array.from(config.clanIds).filter((id) => id !== '0' && !joinedClans.has(id));
+  if (missingClanIds.length > 0 && socketMgr?.ensureClanObjects && socketMgr?.initClanChannelsAndJoin) {
+    try {
+      const session = await internalClient.ensureValidSession?.();
+      const token = session?.token || '';
+      if (token) {
+        const clanDescs = missingClanIds.map((clan_id) => ({ clan_id, clan_name: '' }));
+        socketMgr.ensureClanObjects(clanDescs, token);
+        for (const desc of clanDescs) {
+          const ok = await socketMgr.initClanChannelsAndJoin(desc);
+          if (ok) {
+            joinedClans.add(desc.clan_id);
+            console.log(`[Bot] Force-joined clan ${desc.clan_id} (via CLAN_IDS workaround)`);
+          } else {
+            console.warn(`[Bot] Force-join clan ${desc.clan_id} failed`);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[Bot] Failed to force-init CLAN_IDS:', err);
+    }
+  }
+
+  for (const srcChannelId of config.channelRoutes.keys()) {
+    try {
+      const ch = await resolveChannelById(client, srcChannelId);
+      if (!ch) {
+        console.warn(`[Bot] Route channel ${srcChannelId} could not be resolved (bot may not be in it)`);
+        continue;
+      }
+      const clanId = ch.clan?.id || '';
+      const isPrivate = Boolean(ch.is_private);
+      const chType = Number(ch.channel_type || 1);
+      console.log(
+        `[Bot] Route channel ready: id=${srcChannelId}, name="${ch.name || ''}", clan=${clanId || 'unknown'}, private=${isPrivate}, type=${chType}`
+      );
+      if (rawSocket && clanId && clanId !== '0') {
+        if (!joinedClans.has(clanId) && rawSocket.joinClanChat) {
+          await rawSocket.joinClanChat(clanId).catch((err) => {
+            console.warn(`[Bot] Explicit joinClanChat(${clanId}) failed:`, err);
+          });
+          joinedClans.add(clanId);
+        }
+        if (rawSocket.joinChat) {
+          await rawSocket.joinChat(clanId, srcChannelId, chType, !isPrivate).catch((err) => {
+            console.warn(`[Bot] Explicit joinChat(${srcChannelId}) failed:`, err);
+          });
+        }
+      }
+    } catch (err) {
+      console.warn(`[Bot] Failed to inspect/join route channel ${srcChannelId}:`, err);
+    }
+  }
 
   // Pre-warm Whisper worker in background so the first student video grades fast
   whisper.warmUp().catch((err) => {

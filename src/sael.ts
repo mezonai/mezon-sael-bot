@@ -18,6 +18,9 @@ export type SaelIncorrectItem = {
   word?: string;
   phoneme?: string;
   type?: string;
+  score?: number;
+  color?: string;
+  decision?: string;
   diagnosis?: {
     feedback_message?: string;
     biomechanical_guidance?: string;
